@@ -1,0 +1,98 @@
+// Small helpers for building the page without a framework.
+
+// h('button', { class: 'primary', onclick: save, disabled: busy }, 'Save')
+// Attribute rules: "class" and "for" are set as attributes, "dataset" takes
+// an object, names that start with "on" become event listeners, true and
+// false add or leave out boolean attributes, and "value" and "checked" are
+// set as properties. Children may be strings, numbers, nodes, arrays or
+// null.
+export function h(tag, attrs, ...children) {
+  const node = document.createElement(tag);
+  for (const [name, value] of Object.entries(attrs || {})) {
+    if (value === null || value === undefined || value === false) continue;
+    if (name === 'dataset') Object.assign(node.dataset, value);
+    else if (name.startsWith('on') && typeof value === 'function') {
+      node.addEventListener(name.slice(2).toLowerCase(), value);
+    } else if (name === 'value' || name === 'checked' || name === 'selected') {
+      node[name] = value;
+    } else if (value === true) node.setAttribute(name, '');
+    else node.setAttribute(name, value);
+  }
+  append(node, children);
+  return node;
+}
+
+function append(node, child) {
+  if (child === null || child === undefined || child === false) return;
+  if (Array.isArray(child)) child.forEach((item) => append(node, item));
+  else if (child instanceof Node) node.appendChild(child);
+  else node.appendChild(document.createTextNode(String(child)));
+}
+
+export function clear(node) {
+  node.replaceChildren();
+  return node;
+}
+
+// Shows a short message in the header. kind is "info" or "error". Errors
+// stay until they are clicked, other messages disappear after a few seconds.
+export function toast(message, kind = 'info') {
+  const area = document.getElementById('app-messages');
+  const item = h('div', { class: 'message message-' + kind }, message);
+  item.addEventListener('click', () => item.remove());
+  area.appendChild(item);
+  if (kind !== 'error') setTimeout(() => item.remove(), 4000);
+}
+
+// Runs an async action and reports a failure as an error message.
+// Returns the action's result, or undefined when it failed.
+export async function attempt(action) {
+  try {
+    return await action();
+  } catch (error) {
+    toast(error.message || String(error), 'error');
+    return undefined;
+  }
+}
+
+// Returns a function that calls fn once, `wait` milliseconds after the last
+// call. The returned function has flush() to run a pending call at once and
+// cancel() to drop it.
+export function debounce(fn, wait) {
+  let timer = null;
+  let pending = null;
+  const run = () => {
+    timer = null;
+    const args = pending;
+    pending = null;
+    return fn(...args);
+  };
+  const debounced = (...args) => {
+    pending = args;
+    clearTimeout(timer);
+    timer = setTimeout(run, wait);
+  };
+  debounced.flush = () => {
+    if (timer === null) return undefined;
+    clearTimeout(timer);
+    return run();
+  };
+  debounced.cancel = () => {
+    clearTimeout(timer);
+    timer = null;
+    pending = null;
+  };
+  return debounced;
+}
+
+export function formatDate(iso) {
+  if (!iso) return '';
+  const date = new Date(iso);
+  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+}
+
+// 0.0423 becomes "4.2%". null becomes an empty string.
+export function formatPercent(fraction) {
+  if (fraction === null || fraction === undefined) return '';
+  return (fraction * 100).toFixed(1) + '%';
+}

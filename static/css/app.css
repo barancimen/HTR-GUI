@@ -1,0 +1,22 @@
+/* Only the rules the app needs to work. Visual design comes later. */
+
+/* Page view: the image on the left, the text on the right, each scrolling
+   on its own. */
+.page-view { display: flex; flex-direction: column; height: calc(100vh - 6rem); }
+.page-panels { display: flex; flex: 1; min-height: 0; }
+.page-panels > * { flex: 1 1 50%; min-width: 0; display: flex; flex-direction: column; }
+.image-scroll { flex: 1; min-height: 0; overflow: auto; }
+.image-scroll img { display: block; max-width: none; }
+.editor-host { flex: 1; min-height: 0; overflow: auto; }
+.editor-host .cm-editor { height: 100%; }
+
+/* Uncertain text is red, in the editor and everywhere else. */
+.cm-uncertain, .uncertain { color: #b00000; background: #ffe0e0; }
+
+/* Differences between two versions. */
+.diff { white-space: pre-wrap; }
+.diff ins { background: #d8f5d8; text-decoration: none; }
+.diff del { background: #ffd6d6; }
+
+.message-error { color: #b00000; }
+[hidden] { display: none !important; }

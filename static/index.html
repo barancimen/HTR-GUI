@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Handwriting transcription</title>
+  <link rel="stylesheet" href="/static/css/app.css">
+</head>
+<body>
+  <header id="app-header">
+    <nav id="app-nav">
+      <a href="#/" data-route="documents">Documents</a>
+      <a href="#/examples" data-route="examples">Examples</a>
+      <a href="#/search" data-route="search">Search</a>
+      <a href="#/prompt" data-route="prompt">Prompt</a>
+      <a href="#/settings" data-route="settings">Settings</a>
+      <a href="#/jobs" data-route="jobs" id="nav-jobs">Queue</a>
+    </nav>
+    <div id="app-messages" role="status" aria-live="polite"></div>
+  </header>
+  <main id="app-main"></main>
+  <script type="module" src="/static/js/app.js"></script>
+</body>
+</html>
