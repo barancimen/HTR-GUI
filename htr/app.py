@@ -68,6 +68,11 @@ def patch_document(document_id: int, body: DocumentPatch):
     return queries.document(document_id)
 
 
+@api.get("/documents/{document_id}/pages/{number}")
+def page_by_number(document_id: int, number: int):
+    return {"page_id": queries.page_at(document_id, number)}
+
+
 @api.post("/library/scan")
 def scan_library():
     folder = library.library_dir()

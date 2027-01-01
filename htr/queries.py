@@ -10,7 +10,7 @@ import sqlite3
 from typing import Callable
 
 from . import db, services, textops
-from .errors import UserError
+from .errors import UserError, not_found
 from .library import natural_key
 
 # Everything a PageSummary needs, including the current text for the count of
@@ -58,11 +58,19 @@ def documents(document_id: int | None = None) -> list[dict]:
     for row in db.all_rows("SELECT document_id, status, COUNT(*) AS n FROM pages "
                            + where.format("document_id") + " GROUP BY document_id, status", args):
         counts.setdefault(row["document_id"], {})[row["status"]] = row["n"]
+    # The number of the first page that is not corrected yet. The second
+    # query replaces the answers of the first where it has one.
+    first = "SELECT document_id, MIN(page_number) AS number FROM pages {} GROUP BY document_id"
+    open_pages = (where.format("document_id") + " AND " if where else "WHERE ") + "status != 'corrected'"
+    continue_at = {row["document_id"]: row["number"]
+                   for condition in (where.format("document_id"), open_pages)
+                   for row in db.all_rows(first.format(condition), args)}
     return [{
         "id": row["id"], "path": row["path"], "kind": row["kind"], "name": row["name"],
         "page_count": row["page_count"], "missing": bool(row["missing"]),
         "preprocess": db.loads(row["preprocess"]),
         "counts": {"new": 0, "transcribed": 0, "corrected": 0, **counts.get(row["id"], {})},
+        "continue_page_number": continue_at.get(row["id"], 1),
     } for row in sorted(rows, key=lambda row: natural_key(row["path"]))]
 
 
@@ -145,24 +153,46 @@ def next_page(after: int | None, filter_name: str) -> int | None:
     return rows[0]["id"] if rows else None
 
 
+def page_at(document_id: int, number: int) -> int:
+    """The page of a document with this number, or the nearest one it has."""
+    services.get_document(document_id)
+    number = min(max(number, 1), 10 ** 9)
+    row = db.one_row("SELECT id FROM pages WHERE document_id = ? "
+                     "ORDER BY ABS(page_number - ?), page_number LIMIT 1", (document_id, number))
+    if row is None:
+        raise not_found("page")
+    return row["id"]
+
+
+def _neighbour(page: sqlite3.Row, forward: bool) -> int | None:
+    """The page before or after this one in library order. At the end of a
+    document that is a page of the document before or after it."""
+    comparison, direction = (">", "ASC") if forward else ("<", "DESC")
+    sql = (f"SELECT id FROM pages WHERE document_id = ? AND page_number {comparison} ? "
+           f"ORDER BY page_number {direction} LIMIT 1")
+    row = db.one_row(sql, (page["document_id"], page["page_number"]))
+    if row is None:
+        ids = list(document_order())
+        at = ids.index(page["document_id"])
+        beyond = float("-inf") if forward else float("inf")
+        for document_id in ids[at + 1:] if forward else reversed(ids[:at]):
+            row = db.one_row(sql, (document_id, beyond))
+            if row is not None:
+                break
+    return row["id"] if row else None
+
+
 def page_detail(page_id: int) -> dict:
     page = services.get_page(page_id)
     document_row = services.get_document(page["document_id"])
     settings = db.get_settings()
     job = db.one_row("SELECT id, status, error, version_id FROM jobs WHERE page_id = ? "
                      "ORDER BY id DESC LIMIT 1", (page_id,))
-
-    def neighbour(comparison: str, direction: str) -> int | None:
-        row = db.one_row(f"SELECT id FROM pages WHERE document_id = ? AND page_number {comparison} ? "
-                         f"ORDER BY page_number {direction} LIMIT 1",
-                         (page["document_id"], page["page_number"]))
-        return row["id"] if row else None
-
     return {
         **page_summaries([page_id], settings)[0],
         "document": {key: document_row[key] for key in ("id", "name", "path", "kind", "page_count")},
-        "prev_page_id": neighbour("<", "DESC"),
-        "next_page_id": neighbour(">", "ASC"),
+        "prev_page_id": _neighbour(page, forward=False),
+        "next_page_id": _neighbour(page, forward=True),
         "versions": page_versions(page, settings),
         "preprocess": {
             "effective": services.effective_params(page, document_row, settings),

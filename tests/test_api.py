@@ -11,7 +11,8 @@ from tests.conftest import make_pdf, make_png
 SUMMARY = {"id", "document_id", "document_name", "page_number", "source_file", "status", "style",
            "is_example", "missing", "current_version_id", "version_count", "uncertain_count",
            "job_status"}
-DOCUMENT = {"id", "path", "kind", "name", "page_count", "missing", "preprocess", "counts"}
+DOCUMENT = {"id", "path", "kind", "name", "page_count", "missing", "preprocess", "counts",
+            "continue_page_number"}
 VERSION_META = {"id", "page_id", "number", "source", "model", "created_at", "updated_at", "edited",
                 "is_current", "prompt_id", "example_count", "uncertain_count", "cer"}
 VERSION = VERSION_META | {"text", "original_text", "params", "example_page_ids", "usage", "prompt_text"}
@@ -78,8 +79,37 @@ def test_shapes(api, ids):
     assert (detail["version_count"], detail["uncertain_count"], detail["job"]) == (1, 2, None)
     assert set(detail["versions"][0]) == VERSION_META
     assert set(detail["preprocess"]) == {"effective", "page", "document", "global"}
-    assert page(api, ids[2])["next_page_id"] is None
-    assert page(api, ids[3])["prev_page_id"] is None
+
+
+def test_previous_and_next_run_on_into_other_documents(api, ids):
+    assert [page(api, id_)["prev_page_id"] for id_ in ids] == [None, *ids[:-1]]
+    assert [page(api, id_)["next_page_id"] for id_ in ids] == [*ids[1:], None]
+
+
+def test_page_by_number(api, ids):
+    book, notes = (document["id"] for document in api.get("/api/documents").json())
+
+    def at(document_id, number):
+        return api.get(f"/api/documents/{document_id}/pages/{number}").json()["page_id"]
+
+    assert [at(book, number) for number in (1, 2, 3)] == ids[:3]
+    assert at(notes, 2) == ids[4]
+    # A number the document does not have gives its nearest page.
+    assert (at(book, 0), at(book, 99), at(notes, 10 ** 30)) == (ids[0], ids[2], ids[5])
+    refused(api.get("/api/documents/99/pages/1"), 404)
+    refused(api.get(f"/api/documents/{book}/pages/two"), 422)
+
+
+def test_where_to_continue(api, ids):
+    def numbers():
+        return [document["continue_page_number"] for document in api.get("/api/documents").json()]
+
+    assert numbers() == [1, 1]
+    for id_ in ids[:2] + ids[3:]:
+        add(api, id_)
+        assert patch(api, id_, status="corrected").status_code == 200
+    # The first page that is not corrected, or the first page when all are.
+    assert numbers() == [3, 1]
 
 
 def test_errors_are_readable(api, ids):
