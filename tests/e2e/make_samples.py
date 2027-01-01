@@ -13,6 +13,8 @@ from PIL import Image, ImageDraw, ImageFilter, ImageFont
 
 FONT = "/usr/share/fonts/truetype/liberation/LiberationSerif-Italic.ttf"
 W, H = 1240, 1754  # A4 at 150 dpi
+# Grothendieck's 1971 "Hexenküche" sketch, public domain, from Wikimedia Commons.
+SCAN = Path(__file__).with_name("hexenkueche-1971.jpg")
 
 PAGES = [
     ("12 March 2019", [
@@ -107,9 +109,14 @@ def main(out):
     pdf = pymupdf.open()
     tmp = out / "_tmp.jpg"
     for i in range(4):
-        make_page(i, seed=1).save(tmp, quality=85)
-        page = pdf.new_page(width=595, height=842)
-        page.insert_image(page.rect, filename=str(tmp))
+        if i == 0:
+            scan = Image.open(SCAN)
+            page = pdf.new_page(width=595, height=595 * scan.height / scan.width)
+            page.insert_image(page.rect, filename=str(SCAN))
+        else:
+            page = pdf.new_page(width=595, height=842)
+            make_page(i, seed=1).save(tmp, quality=85)
+            page.insert_image(page.rect, filename=str(tmp))
     pdf.save(out / "notebook-2019.pdf")
     tmp.unlink()
 

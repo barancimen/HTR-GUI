@@ -70,7 +70,7 @@ With `HTR_FAKE_MODEL=1` the app sends nothing to Google and returns made-up tran
 
 ## The screenshot
 
-`screenshot.png` is the picture of the page view that `README.md` shows. `npm run screenshot` takes it from the app in fake mode with made-up scans, so nothing is read from your own data.
+`screenshot.png` is the picture of the page view that `README.md` shows. `npm run screenshot` takes it from the app in fake mode with made-up scans, so nothing is read from your own data. The first sample page is Alexander Grothendieck's 1971 "Hexenküche" sketch, a public-domain scan from Wikimedia Commons.
 
 `tools/pre-commit` is a git hook that takes the picture again on every fifth commit and adds it to that commit. Git doesn't copy hooks along with a clone, so turn it on once in each clone, from the top folder:
 
