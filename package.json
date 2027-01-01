@@ -3,7 +3,8 @@
   "private": true,
   "type": "module",
   "scripts": {
-    "build:editor": "esbuild editor-src/editor.js --bundle --format=esm --minify --outfile=static/vendor/editor.js"
+    "build:editor": "esbuild editor-src/editor.js --bundle --format=esm --minify --outfile=static/vendor/editor.js",
+    "test:editor": "node editor-src/test.mjs"
   },
   "devDependencies": {
     "@codemirror/commands": "^6.11.2",

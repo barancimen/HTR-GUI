@@ -1,0 +1,25 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>Editor test</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="/static/css/app.css">
+<style>.editor-host { width: 400px; height: 300px; }</style>
+</head>
+<body>
+<div class="editor-host"></div>
+<script type="module">
+import { createEditor } from '/static/vendor/editor.js';
+window.changes = [];
+window.saves = 0;
+window.editor = createEditor({
+  parent: document.querySelector('.editor-host'),
+  doc: '',
+  uncertainRegex: '\\{\\?.*?\\?\\}',
+  onChange: (text) => window.changes.push(text),
+  onSave: () => { window.saves += 1; },
+});
+</script>
+</body>
+</html>
