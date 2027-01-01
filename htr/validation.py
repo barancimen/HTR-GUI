@@ -74,7 +74,7 @@ def _check_text(key: str, name: str, value: str) -> str:
         raise UserError(f"{name} cannot be empty.")
     if key == "library_dir" and value:
         try:
-            folder = config.ROOT / Path(value).expanduser()
+            folder = (config.ROOT / Path(value).expanduser()).resolve()
             is_file = folder.exists() and not folder.is_dir()
         except (OSError, ValueError, RuntimeError):
             raise UserError(f"{name} is not a folder that can be used.") from None
