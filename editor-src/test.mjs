@@ -118,13 +118,13 @@ const tests = {
     await load(`${'line\n'.repeat(299)}target\n${'line\n'.repeat(300)}`);
     await page.evaluate(() => document.activeElement.blur());
     await call('gotoLine', 300);
-    await type('X');
-    assert.equal((await value()).split('\n')[299], 'Xtarget');
     await page.waitForTimeout(200);
     const host = await page.locator('.editor-host').boundingBox();
-    const line = await page.locator('.cm-line', { hasText: 'Xtarget' }).boundingBox();
+    const line = await page.locator('.cm-line', { hasText: 'target' }).boundingBox();
     const middle = line.y + line.height / 2 - host.y;
     assert.ok(Math.abs(middle - host.height / 2) < 40, `line is at ${middle}`);
+    await type('X');
+    assert.equal((await value()).split('\n')[299], 'Xtarget');
     await load('a\nb');
     await call('gotoLine', 99);
     await type('X');
