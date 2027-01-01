@@ -1,0 +1,218 @@
+// The settings: the Google credential, the general settings and the default
+// image settings.
+
+import { get, post, put } from '../api.js';
+import { clear, h } from '../dom.js';
+import { createField } from './fields.js';
+
+const CREDENTIAL_TEXT = {
+  environment: 'An API key is set in the environment of the app.',
+  env_file: 'An API key is stored in the .env file.',
+  vertex: 'The app uses Vertex AI with the Google Cloud account that is set in the environment.',
+  fake: 'The app runs in test mode. It makes up transcriptions and sends nothing to Google.',
+};
+
+export async function mount(container) {
+  const [settings, credential] = await Promise.all([get('/settings'), get('/credential')]);
+  container.classList.add('settings-view');
+  container.append(
+    h('h1', null, 'Settings'),
+    credentialSection(credential),
+    generalSection(settings),
+    imageSection(settings));
+}
+
+// --- Google credential ------------------------------------------------------
+
+function credentialSection(credential) {
+  const status = h('p', { class: 'credential-status', role: 'status' });
+  const message = createMessage();
+  const input = h('input', { id: 'api-key', type: 'password', size: 50, autocomplete: 'new-password' });
+  const button = h('button', { type: 'submit' }, 'Store the key');
+
+  function show(current) {
+    status.textContent = current.configured
+      ? CREDENTIAL_TEXT[current.source] || 'A credential is configured.'
+      : 'No API key is configured yet, so pages cannot be transcribed.';
+  }
+
+  async function save(event) {
+    event.preventDefault();
+    const key = input.value.trim();
+    if (!key) {
+      message.error('Enter an API key first.');
+      return;
+    }
+    await message.run(button, async () => {
+      show(await put('/credential', { api_key: key }));
+      input.value = '';
+      return 'The key was stored.';
+    });
+  }
+
+  show(credential);
+  return h('section', { class: 'settings-credential' },
+    h('h2', null, 'Google credential'),
+    status,
+    h('form', { onsubmit: save },
+      h('p', null, h('label', { for: 'api-key' }, 'Gemini API key'), ' ', input, ' ', button),
+      message.node),
+    h('p', { class: 'help' }, 'The key is kept in a file called ', h('code', null, '.env'),
+      ' in the app folder and is never shown here. You can also set ', h('code', null, 'GEMINI_API_KEY'),
+      ' in the environment before you start the app. A key in the environment is used instead of the one in the file.'));
+}
+
+// --- The two forms ----------------------------------------------------------
+
+function generalSection(settings) {
+  const folder = h('p', { class: 'library-folder' });
+  const scanOffer = h('div', { class: 'scan-offer', hidden: true });
+  const showFolder = (path) => { folder.textContent = 'The scans are read from ' + path + '.'; };
+  showFolder(settings.library_dir);
+
+  const form = settingsForm({
+    spec: settings.spec,
+    values: settings.values,
+    defaults: settings.defaults,
+    idPrefix: 'setting',
+    defaultsMessage: 'The defaults are filled in, including the folder that holds the scans. '
+      + 'They are used after you choose Save.',
+    async save(changes) {
+      if ('uncertain_regex' in changes) checkBrowserPattern(changes.uncertain_regex);
+      const answer = await put('/settings', changes);
+      showFolder(answer.library_dir);
+      if ('library_dir' in changes) offerScan(scanOffer);
+      return answer.values;
+    },
+  });
+  return h('section', { class: 'settings-general' },
+    h('h2', null, 'General settings'), folder, form, scanOffer);
+}
+
+function imageSection(settings) {
+  const form = settingsForm({
+    spec: settings.preprocess_spec,
+    values: settings.values.preprocess,
+    defaults: settings.defaults.preprocess,
+    idPrefix: 'image',
+    slider: true,
+    defaultsMessage: 'The defaults are filled in. They are used after you choose Save.',
+    save: async (changes) => (await put('/settings', { preprocess: changes })).values.preprocess,
+  });
+  return h('section', { class: 'settings-image' },
+    h('h2', null, 'Default image settings'),
+    h('p', null, 'These settings prepare each scan before it is sent. They apply to every page that has no '
+      + 'settings of its own. You can try them out with a live preview on any page.'),
+    form);
+}
+
+// A form with one control per entry of spec. save gets the changed values
+// and returns all values as the server stored them.
+function settingsForm({ spec, values, defaults, idPrefix, slider, defaultsMessage, save }) {
+  let stored = values;
+  const message = createMessage();
+  const button = h('button', { type: 'submit', class: 'primary' }, 'Save');
+  const fields = spec.map((entry) => createField(entry, {
+    value: values[entry.key], defaultValue: defaults[entry.key], idPrefix, slider,
+  }));
+
+  function submit(event) {
+    event.preventDefault();
+    message.run(button, async () => {
+      const changes = {};
+      for (const field of fields) {
+        const value = field.read();
+        if (value !== stored[field.key]) changes[field.key] = value;
+      }
+      if (!Object.keys(changes).length) return 'Nothing was changed.';
+      stored = await save(changes);
+      // The server may have adjusted a value. Leave a control alone when it
+      // was changed again while the request was running.
+      for (const field of fields) {
+        if (field.key in changes && isUnchanged(field, changes[field.key])) field.write(stored[field.key]);
+      }
+      return 'The settings were saved.';
+    });
+  }
+
+  function fillDefaults() {
+    for (const field of fields) field.write(defaults[field.key]);
+    message.info(defaultsMessage);
+  }
+
+  // The server checks the values, so its messages are the ones to show.
+  return h('form', { class: 'settings-form', novalidate: true, onsubmit: submit },
+    fields.map((field) => field.node),
+    h('p', { class: 'actions' }, button, ' ',
+      h('button', { type: 'button', onclick: fillDefaults }, 'Put back the defaults')),
+    message.node);
+}
+
+function isUnchanged(field, sent) {
+  try { return field.read() === sent; } catch (error) { return false; }
+}
+
+// The server checks the pattern for Python. The editor needs it to work in
+// the browser as well.
+function checkBrowserPattern(pattern) {
+  try {
+    new RegExp(pattern, 'g');
+  } catch (error) {
+    throw new Error('"Pattern that marks uncertain text" is not a valid regular expression '
+      + `in the browser: ${error.message}.`);
+  }
+}
+
+// --- Scanning a new folder --------------------------------------------------
+
+function offerScan(area) {
+  const message = createMessage();
+  const problems = h('ul', { class: 'scan-errors' });
+  const button = h('button', { type: 'button', onclick: scan }, 'Scan the folder now');
+
+  function scan() {
+    clear(problems);
+    message.run(button, async () => {
+      const result = await post('/library/scan');
+      for (const { path, error } of result.errors || []) problems.append(h('li', null, `${path}: ${error}`));
+      return `The folder was scanned. Documents: ${result.documents}. Pages: ${result.pages}. `
+        + `New pages: ${result.added_pages}.`
+        + (problems.children.length ? ' These files could not be read:' : '');
+    });
+  }
+
+  clear(area).append(
+    h('p', null, 'The folder that holds the scans was changed. '
+      + 'It still has to be scanned before its pages appear. ', button),
+    message.node, problems);
+  area.hidden = false;
+}
+
+// --- Messages next to a form ------------------------------------------------
+
+function createMessage() {
+  const node = h('p', { class: 'form-message', role: 'status' });
+  const show = (text, failed) => {
+    node.textContent = text;
+    node.classList.toggle('error', failed);
+    node.classList.toggle('message-error', failed);
+  };
+  return {
+    node,
+    info: (text) => show(text, false),
+    error: (text) => show(text, true),
+    // Runs an action with its button disabled and shows the sentence it
+    // returns, or its error.
+    async run(button, action) {
+      button.disabled = true;
+      show('', false);
+      try {
+        show(await action(), false);
+      } catch (error) {
+        show(error.message, true);
+      } finally {
+        button.disabled = false;
+      }
+    },
+  };
+}
