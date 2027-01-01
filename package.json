@@ -4,7 +4,8 @@
   "type": "module",
   "scripts": {
     "build:editor": "esbuild editor-src/editor.js --bundle --format=esm --minify --outfile=static/vendor/editor.js",
-    "test:editor": "node editor-src/test.mjs"
+    "test:editor": "node editor-src/test.mjs",
+    "test:e2e": "node --test --test-concurrency=2 tests/e2e/"
   },
   "devDependencies": {
     "@codemirror/commands": "^6.11.2",
