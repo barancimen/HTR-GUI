@@ -75,6 +75,32 @@ test('fills the window with two panels that scroll on their own', async () => {
   assert.equal(left, right);
   assert.ok(left > 800 && left <= 900, `the panels end at ${left} of 900`);
   assert.deepEqual(scrolling, { imageTop: 120, textMoved: true, overflow: 0 });
+
+  // The scan and the text get most of the height of the window.
+  const height = (selector) => page.locator(selector).evaluate((node) => node.clientHeight);
+  const [scan, editor] = [await height('.image-scroll'), await height('.editor-host')];
+  assert.ok(scan >= 760 && editor >= 720, `the scan gets ${scan} and the text ${editor} of 900`);
+});
+
+test('shows the whole page and keeps doing so', async () => {
+  const fits = () => page.waitForFunction(() => {
+    const scroll = document.querySelector('.image-scroll');
+    const image = scroll?.querySelector('img');
+    return image?.complete && image.naturalWidth > 0 && scroll.scrollHeight <= scroll.clientHeight
+      && scroll.clientHeight - image.clientHeight < 3 && image.clientWidth < scroll.clientWidth;
+  });
+  await open(pages[0].id);
+  assert.ok(await page.locator('.image-scroll').evaluate((node) => node.scrollHeight > node.clientHeight));
+  await page.click('.zoom-page');
+  await fits();
+  await page.setViewportSize({ width: 1400, height: 600 });
+  await fits();
+  await page.click('.next-page');
+  await page.waitForFunction((hash) => location.hash === hash, `#/page/${pages[1].id}`);
+  await fits();
+  await page.click('.zoom-fit');
+  assert.equal(await page.textContent('.zoom-level'), '100%');
+  assert.equal(await page.getAttribute('.zoom-page', 'aria-pressed'), 'false');
 });
 
 test('rotates and keeps other settings of the page', async () => {
@@ -96,8 +122,9 @@ test('rotates and keeps other settings of the page', async () => {
 test('previews, undoes and saves image settings', async () => {
   const { id } = pages[2];
   await open(id);
-  await page.getByLabel('Original image').check();
-  await page.click('.image-settings summary');
+  await page.getByLabel('Original', { exact: true }).check();
+  assert.ok(!await page.isVisible('.image-settings'));
+  await page.click('.image-settings-button');
   assert.match(await page.textContent('.image-settings-origin'), /come from the defaults/);
   assert.ok(await page.isDisabled('.undo-settings'));
 

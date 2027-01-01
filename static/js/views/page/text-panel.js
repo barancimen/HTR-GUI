@@ -94,32 +94,43 @@ export function createTextPanel(ctx) {
   });
   const saveState = h('span', { class: 'save-state' });
 
+  // What is needed now and then stays out of the way until it is asked for.
+  let moreOpen = false;
+  const more = button('more-button', 'More', () => setMore(!moreOpen));
+  more.title = 'Other actions, differences between versions, details and keyboard shortcuts';
+
   const emptyPage = h('div', { class: 'no-versions' },
     h('p', null, 'This page has no transcription yet.'), transcribeFirst, ' ', startEmpty);
   const versionTools = h('div', { class: 'version-toolbar' },
-    versionField, ' ', transcribeAgain, ' ', makeCurrent, ' ', copy, ' ', remove);
+    versionField, makeCurrent, more, saveState);
   const pageTools = h('div', { class: 'page-toolbar' },
-    h('label', { class: 'corrected' }, corrected, ' Corrected'), ' ', correctedHint, ' ',
-    h('label', { class: 'is-example' }, isExample, ' Use as an example'), ' ',
-    h('label', { class: 'style' }, 'Style ', style), styleList);
-  const exampleHint = h('p', { class: 'hint example-hint' },
-    'Corrected pages used as examples are sent along with other pages, so that the model learns '
-    + 'your handwriting.');
-  const editTools = h('div', { class: 'edit-toolbar' },
-    uncertainCount, ' ', previousMark, ' ', nextMark, ' ', acceptMark, ' ', saveState);
+    h('label', { class: 'corrected' }, corrected, ' Corrected'), correctedHint,
+    h('label', {
+      class: 'is-example',
+      title: 'Corrected pages used as examples are sent along with other pages, so that the model '
+        + 'learns your handwriting.',
+    }, isExample, ' Example'),
+    h('label', { class: 'style' }, 'Style ', style), styleList,
+    h('span', { class: 'edit-toolbar' }, uncertainCount, previousMark, nextMark, acceptMark));
   const editorHost = h('div', { class: 'editor-host' });
   const diffHost = h('div', { class: 'diff-host', hidden: true });
 
   const info = createVersionInfo(ctx);
   const diff = createDiff(ctx, { flush, onShow: showDiff, onClose: () => { closeDiff(); editor.focus(); } });
-  const extras = h('div', { class: 'panel-extras' },
+  const extras = h('div', { class: 'panel-extras', hidden: true },
+    h('div', { class: 'version-actions' }, transcribeAgain, copy, remove),
     diff.element, info.element, createExamplesInfo(ctx).element,
     h('details', { class: 'shortcuts' }, h('summary', null, 'Keyboard shortcuts'),
       h('dl', null, SHORTCUTS.map(([keys, text]) => [
         h('dt', null, h('kbd', null, keys)), h('dd', null, text)]))));
 
   const element = h('section', { class: 'text-panel', 'aria-label': 'Transcription' },
-    emptyPage, versionTools, jobState, pageTools, exampleHint, editTools, editorHost, diffHost, extras);
+    emptyPage, versionTools, pageTools, jobState, editorHost, diffHost, extras);
+
+  function setMore(open) {
+    moreOpen = open;
+    render();
+  }
 
   const editor = createEditor({
     parent: editorHost,
@@ -139,8 +150,10 @@ export function createTextPanel(ctx) {
     const isCurrent = Boolean(version?.is_current);
     emptyPage.hidden = versions.length > 0;
     versionTools.hidden = versions.length === 0;
-    for (const node of [editTools, pageTools, exampleHint]) node.hidden = !version;
+    pageTools.hidden = !version;
     editorHost.hidden = !version || !diffHost.hidden;
+    extras.hidden = !moreOpen || versions.length === 0;
+    more.setAttribute('aria-expanded', String(!extras.hidden));
 
     // Changing the texts in place keeps an open list open.
     while (versionSelect.length > versions.length) versionSelect.remove(versionSelect.length - 1);
@@ -192,6 +205,7 @@ export function createTextPanel(ctx) {
   function showDiff(result) {
     clear(diffHost).append(result);
     diffHost.hidden = false;
+    moreOpen = false; // the differences get the whole height
     render();
     result.querySelector('.close-diff').focus();
   }

@@ -168,8 +168,7 @@ export function createImageSettings(ctx, { onPreview, onReset }) {
     ctx.setDisabled(removePage, !ctx.detail.preprocess.page);
   }
 
-  const element = h('details', { class: 'image-settings' },
-    h('summary', null, 'Image settings'),
+  const element = h('div', { class: 'image-settings' },
     origin,
     notice,
     h('div', { class: 'image-settings-buttons' },

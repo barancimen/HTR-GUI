@@ -40,7 +40,15 @@ const editorText = () => page.locator('.cm-content').evaluate(
   (node) => [...node.querySelectorAll('.cm-line')].map((line) => line.textContent).join('\n'));
 const shown = () => page.locator('.version-select option:checked').textContent();
 const saved = () => page.locator('.save-state', { hasText: /^Saved\.$/ }).waitFor();
-const click = (selector) => page.click(selector);
+
+// The less used parts of the text panel are shown by "More".
+async function click(selector) {
+  const behindMore = await page.locator(`.text-panel .panel-extras ${selector}`).count();
+  if (behindMore && await page.getAttribute('.more-button', 'aria-expanded') !== 'true') {
+    await page.click('.more-button');
+  }
+  await page.click(selector);
+}
 
 async function open(id, query = '') {
   await page.goto(`${app.baseUrl}/#/page/${id}${query}`);

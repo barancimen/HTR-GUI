@@ -29,6 +29,9 @@ export function createImagePanel(ctx) {
   }
 
   let variant = recall('htr.image') === 'original' ? 'original' : 'processed';
+  // The zoom is a share of the panel's width, or it follows the size of the
+  // panel so that the whole page stays in view.
+  let wholePage = recall('htr.zoom') === 'page';
   let zoom = Math.min(Math.max(Number(recall('htr.zoom')) || 1, MIN_ZOOM), MAX_ZOOM);
   let preloaded = false;
 
@@ -36,14 +39,16 @@ export function createImagePanel(ctx) {
   const scroll = h('div', { class: 'image-scroll' }, image);
   const failure = h('p', { class: 'image-error error', hidden: true });
   const zoomLevel = h('span', { class: 'zoom-level' });
-  const choices = [['processed', 'Processed image'], ['original', 'Original image']].map(
-    ([value, text]) => {
-      const input = h('input', {
-        type: 'radio', name: 'image-variant', value, checked: value === variant,
-        onchange() { remember('htr.image', value); show(value); },
-      });
-      return { input, label: h('label', null, input, ' ', text) };
+  const choices = [
+    ['processed', 'Processed', 'The scan as it is sent to the model'],
+    ['original', 'Original', 'The scan as it is in the file'],
+  ].map(([value, text, title]) => {
+    const input = h('input', {
+      type: 'radio', name: 'image-variant', value, checked: value === variant,
+      onchange() { remember('htr.image', value); show(value); },
     });
+    return { input, label: h('label', { title }, input, ' ', text) };
+  });
 
   const settings = createImageSettings(ctx, { onPreview: () => show('processed'), onReset: () => show(variant) });
 
@@ -57,6 +62,7 @@ export function createImagePanel(ctx) {
   image.addEventListener('load', () => {
     failure.hidden = true;
     image.hidden = false;
+    applyZoom();
     if (!preloaded) { preloaded = true; preloadNext(); }
   });
   image.addEventListener('error', () => {
@@ -82,16 +88,36 @@ export function createImagePanel(ctx) {
     const left = (scroll.scrollLeft + x) / (image.clientWidth || 1);
     const top = (scroll.scrollTop + y) / (image.clientHeight || 1);
     zoom = value;
+    wholePage = false;
     remember('htr.zoom', String(zoom));
     applyZoom();
     scroll.scrollLeft = left * image.clientWidth - x;
     scroll.scrollTop = top * image.clientHeight - y;
   }
 
+  function showWholePage() {
+    wholePage = true;
+    remember('htr.zoom', 'page');
+    applyZoom();
+  }
+
+  // The zoom at which the page is as tall as the panel, and never wider.
+  // One pixel is left over, so that rounding cannot bring up a scroll bar.
+  function wholePageZoom() {
+    const { naturalWidth: width, naturalHeight: height } = image;
+    if (!width || !height || !scroll.clientWidth) return zoom;
+    return Math.min(1, ((scroll.clientHeight - 1) * width) / (scroll.clientWidth * height));
+  }
+
   function applyZoom() {
+    if (wholePage) zoom = wholePageZoom();
     image.style.width = `${zoom * 100}%`;
     zoomLevel.textContent = `${Math.round(zoom * 100)}%`;
+    fitPage.setAttribute('aria-pressed', String(wholePage));
   }
+
+  const resized = new ResizeObserver(() => { if (wholePage) applyZoom(); });
+  resized.observe(scroll);
 
   scroll.addEventListener('wheel', (event) => {
     if (!event.ctrlKey) return;
@@ -127,28 +153,46 @@ export function createImagePanel(ctx) {
     show(variant);
   }
 
-  const button = (name, text, onclick) =>
-    h('button', { type: 'button', class: name, onclick }, text);
-  const rotateButton = (name, text, degrees) => {
-    const node = button(name, text, () => ctx.action(node, () => rotate(degrees)));
+  // The buttons show a sign or one word, and say what they do when pointed at.
+  const button = (name, text, title, onclick) =>
+    h('button', { type: 'button', class: name, title, 'aria-label': title, onclick }, text);
+  const rotateButton = (name, text, title, degrees) => {
+    const node = button(name, text, title, () => ctx.action(node, () => rotate(degrees)));
     return node;
   };
+  const fitPage = button('zoom-page', 'Page', 'Show the whole page', showWholePage);
+  const extras = h('div', { class: 'panel-extras', hidden: true }, settings.element);
+  const settingsButton = button('image-settings-button', 'Settings', 'Image settings', () => {
+    extras.hidden = !extras.hidden;
+    settingsButton.setAttribute('aria-expanded', String(!extras.hidden));
+  });
+  settingsButton.setAttribute('aria-expanded', 'false');
 
   element.append(
     h('div', { class: 'image-toolbar' },
       h('span', { class: 'image-choice', role: 'radiogroup', 'aria-label': 'Image to show' },
-        choices.map(({ label }) => [label, ' '])),
-      button('zoom-fit', 'Fit to width', () => setZoom(1)), ' ',
-      button('zoom-out', 'Zoom out', () => setZoom(zoom / ZOOM_STEP)), ' ',
-      button('zoom-in', 'Zoom in', () => setZoom(zoom * ZOOM_STEP)), ' ',
-      zoomLevel, ' ',
-      rotateButton('rotate-left', 'Rotate left', 270), ' ',
-      rotateButton('rotate-right', 'Rotate right', 90)),
+        choices.map(({ label }) => label)),
+      h('span', { class: 'tool-group' },
+        button('zoom-out', '\u2212', 'Zoom out', () => setZoom(zoom / ZOOM_STEP)),
+        zoomLevel,
+        button('zoom-in', '+', 'Zoom in', () => setZoom(zoom * ZOOM_STEP)),
+        button('zoom-fit', 'Width', 'Fit to the width of the panel', () => setZoom(1)),
+        fitPage),
+      h('span', { class: 'tool-group' },
+        rotateButton('rotate-left', '\u21ba', 'Rotate left', 270),
+        rotateButton('rotate-right', '\u21bb', 'Rotate right', 90)),
+      settingsButton),
     failure,
     scroll,
-    h('div', { class: 'panel-extras' }, settings.element));
+    extras);
 
   applyZoom();
   show(variant);
-  return { element, destroy: settings.destroy };
+  return {
+    element,
+    destroy() {
+      resized.disconnect();
+      settings.destroy();
+    },
+  };
 }
