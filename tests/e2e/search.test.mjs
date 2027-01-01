@@ -7,19 +7,6 @@ let browser;
 let page;
 let pages;
 
-// The app has no icon, which Chrome reports as an error of its own.
-async function openView(url) {
-  const view = await openPage(browser);
-  view.removeAllListeners('console');
-  view.on('console', (message) => {
-    if (message.type() === 'error' && !message.location().url.endsWith('/favicon.ico')) {
-      view.problems.push(message.text());
-    }
-  });
-  await view.goto(url);
-  return view;
-}
-
 before(async () => {
   app = await startApp();
   await app.seed();
@@ -30,7 +17,7 @@ before(async () => {
   });
   ({ pages } = await app.api('GET', '/pages'));
   browser = await openBrowser();
-  page = await openView(app.baseUrl + '/#/search');
+  page = await openPage(browser, app.baseUrl + '/#/search');
   await page.waitForSelector('#search-pattern');
 });
 after(async () => {

@@ -8,23 +8,10 @@ let app;
 let browser;
 let page;
 
-// The app has no icon, which Chrome reports as an error of its own.
-async function openView(url) {
-  const view = await openPage(browser);
-  view.removeAllListeners('console');
-  view.on('console', (message) => {
-    if (message.type() === 'error' && !message.location().url.endsWith('/favicon.ico')) {
-      view.problems.push(message.text());
-    }
-  });
-  await view.goto(url);
-  return view;
-}
-
 before(async () => {
   app = await startApp();
   browser = await openBrowser();
-  page = await openView(app.baseUrl + '/#/settings');
+  page = await openPage(browser, app.baseUrl + '/#/settings');
   await page.waitForSelector('.settings-image form');
 });
 after(async () => {
@@ -172,7 +159,7 @@ test('storing a key configures the credential', async () => {
     },
   });
   try {
-    const other = await openView(real.baseUrl + '/#/settings');
+    const other = await openPage(browser, real.baseUrl + '/#/settings');
     await other.waitForSelector('.credential-status');
     assert.match(await other.textContent('.credential-status'), /No API key is configured/);
     await other.fill('#api-key', 'test-key-123');

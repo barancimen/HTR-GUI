@@ -7,26 +7,13 @@ let browser;
 let page;
 let total;
 
-// The app has no icon, which Chrome reports as an error of its own.
-async function openView(url) {
-  const view = await openPage(browser);
-  view.removeAllListeners('console');
-  view.on('console', (message) => {
-    if (message.type() === 'error' && !message.location().url.endsWith('/favicon.ico')) {
-      view.problems.push(message.text());
-    }
-  });
-  await view.goto(url);
-  return view;
-}
-
 before(async () => {
   app = await startApp();
   const documents = await app.seed({ transcribe: false });
   total = documents.reduce((sum, document) => sum + document.page_count, 0);
   await app.api('PUT', '/settings', { concurrency: 1 });
   browser = await openBrowser();
-  page = await openView(app.baseUrl + '/#/jobs');
+  page = await openPage(browser, app.baseUrl + '/#/jobs');
   await page.waitForSelector('.jobs-counts');
 });
 after(async () => {
