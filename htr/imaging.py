@@ -30,6 +30,12 @@ CACHE_VERSION = 1
 
 ORIGINAL_JPEG_QUALITY = 88
 
+# No PDF page is rendered with a longer side than this.
+MAX_PDF_SIDE = 5000
+
+# A PDF page is a scan when one image covers at least this share of it.
+SCAN_COVERAGE = 0.8
+
 # The background estimate never goes below this, so that black scanner borders
 # are not amplified into noise.
 MIN_BACKGROUND = 24
@@ -46,12 +52,26 @@ _PAGE_CACHE_BYTES = 600_000_000
 _page_cache: OrderedDict[tuple, np.ndarray] = OrderedDict()
 _page_cache_lock = threading.Lock()
 
-# MuPDF must not be used from two threads at the same time.
+# MuPDF must not be used from two threads at the same time. The lock also
+# guards the open documents and the page layouts.
 _pdf_lock = threading.Lock()
+
+# Open documents, because opening a large PDF again for every page is slow.
+_DOCUMENT_ITEMS = 4
+_documents: OrderedDict[tuple, pymupdf.Document] = OrderedDict()
+
+# The result of _read_layout for each page that was used.
+_LAYOUT_ITEMS = 20_000
+_layouts: OrderedDict[tuple, tuple[float, float, tuple[float, float] | None]] = OrderedDict()
 
 
 def _is_pdf(path: Path) -> bool:
     return path.suffix.lower() == ".pdf"
+
+
+def _file_key(path: Path) -> tuple[str, int, int]:
+    stat = path.stat()
+    return os.path.abspath(path), stat.st_mtime_ns, stat.st_size
 
 
 def _open_pdf(path: Path) -> pymupdf.Document:
@@ -74,16 +94,87 @@ def count_pages(path: Path) -> int:
         return 1
 
 
-def _load_pdf_page(path: Path, page_index: int, dpi: int) -> np.ndarray:
-    with _pdf_lock, _open_pdf(path) as document:
-        if not 0 <= page_index < document.page_count:
-            raise IndexError(f"{path.name} has no page {page_index + 1}.")
-        pixmap = document[page_index].get_pixmap(
-            dpi=dpi, colorspace=pymupdf.csRGB, alpha=False)
+def _get_pdf_page(path: Path, page_index: int) -> pymupdf.Page:
+    """A page of a document that stays open. The caller holds _pdf_lock."""
+    key = _file_key(path)
+    if key not in _documents:
+        document = _open_pdf(path)
+        for old in [k for k in _documents if k[0] == key[0]]:
+            _documents.pop(old).close()
+        _documents[key] = document
+        while len(_documents) > _DOCUMENT_ITEMS:
+            _documents.popitem(last=False)[1].close()
+    _documents.move_to_end(key)
+    document = _documents[key]
+    if not 0 <= page_index < document.page_count:
+        raise IndexError(f"{path.name} has no page {page_index + 1}.")
+    return document[page_index]
+
+
+def _scan_dpi(page: pymupdf.Page) -> tuple[float, float] | None:
+    """The horizontal and vertical resolution of a scanned page, None for other pages."""
+    best = None
+    # MuPDF gives the positions of images before the page's own rotation.
+    turn = page.rotation_matrix
+    for info in page.get_image_info():
+        covered = pymupdf.Rect(info["bbox"]) * turn & page.rect
+        if covered.is_empty or covered.get_area() < SCAN_COVERAGE * page.rect.get_area():
+            continue
+        # The first two and the next two numbers are the image's width and
+        # height as they lie on the page, also when the image is turned.
+        a, b, c, d = tuple(pymupdf.Matrix(info["transform"]) * turn)[:4]
+        across = info["width"] * 72 / math.hypot(a, b)
+        down = info["height"] * 72 / math.hypot(c, d)
+        dpi = (down, across) if abs(b) > abs(a) else (across, down)
+        # Fax scans have fewer lines than columns. They keep their proportions.
+        if max(dpi) > 1.01 * min(dpi):
+            dpi = (max(dpi), max(dpi))
+        # Some scanners store the ink and the paper as separate images.
+        if best is None or max(dpi) > max(best):
+            best = dpi
+    return best
+
+
+def _read_layout(path: Path, page_index: int) -> tuple[float, float, tuple[float, float] | None]:
+    """Width and height of a PDF page in inches, and the resolution if it is a scan."""
+    key = (*_file_key(path), page_index)
+    with _pdf_lock:
+        if key not in _layouts:
+            page = _get_pdf_page(path, page_index)
+            _layouts[key] = (page.rect.width / 72, page.rect.height / 72, _scan_dpi(page))
+            while len(_layouts) > _LAYOUT_ITEMS:
+                _layouts.popitem(last=False)
+        _layouts.move_to_end(key)
+        return _layouts[key]
+
+
+def _render_size(path: Path, page_index: int, pdf_dpi: int, max_side: int) -> tuple[int, int] | None:
+    """Width and height in pixels at which to render a PDF page, None for image files.
+
+    Scans are never enlarged, and other pages never go above pdf_dpi.
+    """
+    if not _is_pdf(path):
+        return None
+    width, height, scan_dpi = _read_layout(path, page_index)
+    dpi_x, dpi_y = scan_dpi or (pdf_dpi, pdf_dpi)
+    width, height = width * dpi_x, height * dpi_y
+    limit = min(max_side, MAX_PDF_SIDE) if max_side > 0 else MAX_PDF_SIDE
+    scale = min(1, limit / max(width, height))
+    return max(1, round(width * scale)), max(1, round(height * scale))
+
+
+def _load_pdf_page(path: Path, page_index: int, size: tuple[int, int]) -> np.ndarray:
+    width, height = size
+    with _pdf_lock:
+        page = _get_pdf_page(path, page_index)
+        # Whole pixels in both directions keep the pixels of a scan as they are.
+        matrix = pymupdf.Matrix(width / page.rect.width, height / page.rect.height)
+        pixmap = page.get_pixmap(matrix=matrix, colorspace=pymupdf.csRGB, alpha=False)
         rgb = np.frombuffer(pixmap.samples, np.uint8).reshape(
             pixmap.height, pixmap.stride)[:, :pixmap.width * 3]
         rgb = rgb.reshape(pixmap.height, pixmap.width, 3)
-        return cv2.cvtColor(rgb, cv2.COLOR_RGB2BGR)
+        # A rounding error in MuPDF can add a row or a column.
+        return cv2.cvtColor(rgb[:height, :width], cv2.COLOR_RGB2BGR)
 
 
 def _high_depth_to_uint8(values: np.ndarray) -> np.ndarray:
@@ -116,20 +207,24 @@ def _load_image_page(path: Path, page_index: int) -> np.ndarray:
         return cv2.cvtColor(np.asarray(image.convert("RGB")), cv2.COLOR_RGB2BGR)
 
 
-def load_page(path: Path, page_index: int = 0, *, pdf_dpi: int = 200) -> np.ndarray:
-    """One page as a BGR uint8 array. The array is shared and read-only."""
+def load_page(path: Path, page_index: int = 0, *, pdf_dpi: int = 200,
+              max_side: int = 0) -> np.ndarray:
+    """One page as a BGR uint8 array. The array is shared and read-only.
+
+    A scanned PDF page comes in the resolution of the scan, any other PDF page
+    in pdf_dpi. With max_side, a PDF page is rendered with its longest side at
+    most that long. Image files always come in full size.
+    """
     path = Path(path)
-    stat = path.stat()
-    key = (os.path.abspath(path), stat.st_mtime_ns, stat.st_size, page_index,
-           pdf_dpi if _is_pdf(path) else 0)
+    if page_index < 0:
+        raise IndexError("The page index cannot be negative.")
+    size = _render_size(path, page_index, pdf_dpi, max_side)
+    key = (*_file_key(path), page_index, size)
     with _page_cache_lock:
         if key in _page_cache:
             _page_cache.move_to_end(key)
             return _page_cache[key]
-    if page_index < 0:
-        raise IndexError("The page index cannot be negative.")
-    page = (_load_pdf_page(path, page_index, pdf_dpi) if _is_pdf(path)
-            else _load_image_page(path, page_index))
+    page = _load_pdf_page(path, page_index, size) if size else _load_image_page(path, page_index)
     page.flags.writeable = False
     with _page_cache_lock:
         _page_cache[key] = page
@@ -304,9 +399,8 @@ def _cached(cache_dir: Path | None, path: Path, key: dict, render) -> bytes:
     """Return the cached bytes for `key`, or call `render` and store them."""
     if cache_dir is None:
         return render()
-    stat = path.stat()
-    key = {"version": CACHE_VERSION, "path": os.path.abspath(path),
-           "mtime": stat.st_mtime_ns, "size": stat.st_size, **key}
+    name, mtime, size = _file_key(path)
+    key = {"version": CACHE_VERSION, "path": name, "mtime": mtime, "size": size, **key}
     name = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
     target = Path(cache_dir) / name[:2] / f"{name}.jpg"
     try:
@@ -338,9 +432,11 @@ def render_processed(path: Path, page_index: int, params: dict | None, *,
     p = normalize_params(params)
     return _cached(
         cache_dir, path,
-        {"kind": "processed", "index": page_index, "dpi": pdf_dpi, "params": p},
-        lambda: encode_jpeg(preprocess(load_page(path, page_index, pdf_dpi=pdf_dpi), p),
-                            p["jpeg_quality"]))
+        {"kind": "processed", "index": page_index, "params": p,
+         "render": _render_size(path, page_index, pdf_dpi, p["max_side"])},
+        lambda: encode_jpeg(
+            preprocess(load_page(path, page_index, pdf_dpi=pdf_dpi, max_side=p["max_side"]), p),
+            p["jpeg_quality"]))
 
 
 def render_original(path: Path, page_index: int, *, pdf_dpi: int = 200,
@@ -350,8 +446,9 @@ def render_original(path: Path, page_index: int, *, pdf_dpi: int = 200,
     path = Path(path)
     return _cached(
         cache_dir, path,
-        {"kind": "original", "index": page_index, "dpi": pdf_dpi,
-         "max_side": max_side, "rotate": rotate},
+        {"kind": "original", "index": page_index, "max_side": max_side, "rotate": rotate,
+         "render": _render_size(path, page_index, pdf_dpi, max_side)},
         lambda: encode_jpeg(
-            _rotate(_shrink(load_page(path, page_index, pdf_dpi=pdf_dpi), max_side), rotate),
+            _rotate(_shrink(load_page(path, page_index, pdf_dpi=pdf_dpi, max_side=max_side),
+                            max_side), rotate),
             ORIGINAL_JPEG_QUALITY))

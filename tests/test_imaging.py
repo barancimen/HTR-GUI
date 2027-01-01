@@ -14,6 +14,7 @@ from htr import defaults, imaging
 @pytest.fixture(autouse=True)
 def empty_page_cache():
     imaging._page_cache.clear()
+    imaging._layouts.clear()
 
 
 def halves(left, right, width=40, height=20):
@@ -170,6 +171,175 @@ def test_page_cache(tmp_path, monkeypatch):
     Image.new("RGB", (30, 21)).save(tmp_path / "last.png")
     imaging.load_page(tmp_path / "last.png")
     assert len(imaging._page_cache) == 2
+
+
+# --- Scanned PDF pages ------------------------------------------------------
+
+A5_INCHES = (148 / 25.4, 210 / 25.4)
+
+
+def scan_pdf(path, dpi, *, inches=A5_INCHES, turn=0, rotation=0, crop=None):
+    """A PDF page filled by one JPEG with a dark top left corner. Returns the image size."""
+    width, height = (round(side * dpi) for side in inches)
+    image = np.full((height, width, 3), 230, np.uint8)
+    image[:height // 4, :width // 4] = 20
+    page_size = inches[::-1] if turn in (90, 270) else inches
+    with pymupdf.open() as document:
+        page = document.new_page(width=page_size[0] * 72, height=page_size[1] * 72)
+        page.insert_image(page.rect, stream=imaging.encode_jpeg(image), rotate=turn,
+                          keep_proportion=False)
+        if crop:
+            page.set_cropbox(crop)
+        page.set_rotation(rotation)
+        document.save(path)
+    return width, height
+
+
+@pytest.mark.parametrize("dpi, width, height", [(300, 1748, 2480), (600, 3496, 4961)])
+def test_scan_keeps_its_own_resolution(tmp_path, dpi, width, height):
+    path = tmp_path / "a.pdf"
+    assert scan_pdf(path, dpi) == (width, height)
+    assert imaging._read_layout(path, 0)[2] == pytest.approx((dpi, dpi), rel=0.001)
+    page = imaging.load_page(path, pdf_dpi=72)
+    assert page.shape == (height, width, 3)
+    # The pixels of the scan come through without being resampled.
+    assert page[height // 8, width // 8].tolist() == [20] * 3
+    assert page[-1, -1].tolist() == [230] * 3
+    assert imaging.load_page(path, max_side=320).shape == (320, round(320 * width / height), 3)
+
+
+@pytest.mark.parametrize("turn", [0, 90])
+@pytest.mark.parametrize("rotation", [0, 90, 180, 270])
+def test_turned_scan(tmp_path, turn, rotation):
+    path = tmp_path / "a.pdf"
+    width, height = scan_pdf(path, 150, turn=turn, rotation=rotation)
+    sideways = (turn + rotation) % 180 == 90
+    assert imaging._read_layout(path, 0)[2] == pytest.approx((150, 150), rel=0.002)
+    page = imaging.load_page(path)
+    assert page.shape[:2] == ((width, height) if sideways else (height, width))
+    corners = [page[y, x].max() < 60 for y, x in ((20, 20), (20, -20), (-20, -20), (-20, 20))]
+    assert sum(corners) == 1
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+def test_scan_with_crop_box(tmp_path, rotation):
+    path = tmp_path / "a.pdf"
+    scan_pdf(path, 300, rotation=rotation, crop=pymupdf.Rect(36, 36, 360, 540))
+    assert imaging._read_layout(path, 0)[2] == pytest.approx((300, 300), rel=0.001)
+    shape = (2100, 1350, 3)
+    assert imaging.load_page(path).shape == (shape if rotation == 0 else (1350, 2100, 3))
+
+
+def test_scan_with_margin(tmp_path):
+    stream = imaging.encode_jpeg(np.full((900, 600), 200, np.uint8))
+    with pymupdf.open() as document:
+        nearly = document.new_page(width=152, height=224)
+        nearly.insert_image(pymupdf.Rect(4, 4, 148, 220), stream=stream)
+        photo = document.new_page(width=300, height=400)
+        photo.insert_image(pymupdf.Rect(4, 4, 148, 220), stream=stream)
+        document.save(tmp_path / "a.pdf")
+    assert imaging._read_layout(tmp_path / "a.pdf", 0)[2] == pytest.approx((300, 300))
+    assert imaging._read_layout(tmp_path / "a.pdf", 1)[2] is None
+
+
+def test_fax_scan_keeps_its_proportions(tmp_path):
+    stream = imaging.encode_jpeg(np.full((200, 400), 200, np.uint8))
+    with pymupdf.open() as document:
+        page = document.new_page(width=144, height=144)
+        page.insert_image(page.rect, stream=stream, keep_proportion=False)
+        document.save(tmp_path / "a.pdf")
+    assert imaging.load_page(tmp_path / "a.pdf").shape == (400, 400, 3)
+
+
+def test_text_page_uses_pdf_dpi(tmp_path):
+    path = tmp_path / "a.pdf"
+    with pymupdf.open() as document:
+        document.new_page(width=360, height=720).insert_text((72, 72), "Some text")
+        document.save(path)
+    assert imaging._read_layout(path, 0)[2] is None
+    assert imaging.load_page(path).shape == (2000, 1000, 3)
+    assert imaging.load_page(path, pdf_dpi=100).shape == (1000, 500, 3)
+    assert imaging.load_page(path, max_side=500).shape == (500, 250, 3)
+    assert imaging.load_page(path, max_side=4000).shape == (2000, 1000, 3)
+    assert imaging.load_page(path, pdf_dpi=1200).shape == (5000, 2500, 3)
+
+
+def test_largest_size(tmp_path):
+    path = tmp_path / "a.pdf"
+    scan_pdf(path, 600, inches=(2, 10))
+    assert imaging.load_page(path).shape == (5000, 1000, 3)
+    assert imaging.load_page(path, max_side=6000).shape == (5000, 1000, 3)
+
+
+def test_max_side_never_enlarges_a_scan(tmp_path):
+    path = tmp_path / "a.pdf"
+    width, height = scan_pdf(path, 100)
+    assert imaging.load_page(path, max_side=2048).shape == (height, width, 3)
+    assert decode(imaging.render_processed(path, 0, None)).shape == (height, width)
+    for max_side in (1, 319, 320, 511):
+        assert max(imaging.load_page(path, max_side=max_side).shape) == max(max_side, 3)
+
+
+def test_scan_is_processed_at_the_wanted_size(tmp_path):
+    path = tmp_path / "a.pdf"
+    width, height = scan_pdf(path, 300)
+    assert decode(imaging.render_processed(path, 0, None)).shape == (2048, 1444)
+    assert decode(imaging.render_processed(path, 0, {"rotate": 90})).shape == (1444, 2048)
+    assert decode(imaging.render_processed(path, 0, {"max_side": 0})).shape == (height, width)
+    assert decode(imaging.render_original(path, 0)).shape == (height, width, 3)
+    assert decode(imaging.render_original(path, 0, max_side=320, rotate=90)).shape == (226, 320, 3)
+
+
+def test_pdf_cache_keys(tmp_path):
+    cache = tmp_path / "cache"
+    scanned, text = tmp_path / "scan.pdf", tmp_path / "text.pdf"
+    scan_pdf(scanned, 100)
+    with pymupdf.open() as document:
+        document.new_page(width=360, height=720)
+        document.save(text)
+
+    def files_after(path, **options):
+        imaging.render_original(path, 0, cache_dir=cache, **options)
+        imaging.render_processed(path, 0, None, cache_dir=cache, pdf_dpi=options.get("pdf_dpi", 200))
+        return len(list(cache.rglob("*.jpg")))
+
+    assert files_after(scanned) == 2
+    assert files_after(scanned, pdf_dpi=90) == 2
+    assert files_after(scanned, max_side=320) == 3
+    assert files_after(text) == 5
+    assert files_after(text, pdf_dpi=90) == 7
+    assert imaging.load_page(scanned) is imaging.load_page(scanned, pdf_dpi=90)
+    assert imaging.load_page(scanned) is not imaging.load_page(scanned, max_side=320)
+    assert imaging.load_page(text) is not imaging.load_page(text, pdf_dpi=90)
+
+    scan_pdf(scanned, 120)
+    os.utime(scanned, (1, 1))
+    assert imaging.load_page(scanned).shape == (992, 699, 3)
+    assert files_after(scanned) == 9
+
+
+def test_open_documents(tmp_path, monkeypatch):
+    for document in imaging._documents.values():
+        document.close()
+    imaging._documents.clear()
+    path = tmp_path / "a.pdf"
+    scan_pdf(path, 50)
+    imaging.load_page(path)
+    (first,) = imaging._documents.values()
+    with monkeypatch.context() as patch:
+        patch.setattr(imaging, "_open_pdf", lambda path: pytest.fail("opened again"))
+        imaging.load_page(path, max_side=100)
+    os.utime(path, (1, 1))
+    imaging.load_page(path)
+    assert first.is_closed and len(imaging._documents) == 1
+    for i in range(6):
+        scan_pdf(tmp_path / f"{i}.pdf", 50)
+    with ThreadPoolExecutor(8) as pool:
+        shapes = set(pool.map(
+            lambda i: imaging.load_page(tmp_path / f"{i % 6}.pdf", max_side=100 + i % 2).shape[0],
+            range(48)))
+    assert shapes == {100, 101}
+    assert len(imaging._documents) == imaging._DOCUMENT_ITEMS
 
 
 # --- Parameters -------------------------------------------------------------
