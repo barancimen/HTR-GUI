@@ -1,0 +1,356 @@
+import io
+import os
+from concurrent.futures import ThreadPoolExecutor
+
+import cv2
+import numpy as np
+import pymupdf
+import pytest
+from PIL import Image
+
+from htr import defaults, imaging
+
+
+@pytest.fixture(autouse=True)
+def empty_page_cache():
+    imaging._page_cache.clear()
+
+
+def halves(left, right, width=40, height=20):
+    """An RGB image with a different colour in each half."""
+    array = np.zeros((height, width, 3), np.uint8)
+    array[:, :width // 2] = left
+    array[:, width // 2:] = right
+    return Image.fromarray(array)
+
+
+def decode(data: bytes) -> np.ndarray:
+    return cv2.imdecode(np.frombuffer(data, np.uint8), cv2.IMREAD_UNCHANGED)
+
+
+def notebook_page(height=1000, width=800):
+    """Dark and faint strokes on paper that gets darker to the right."""
+    light = np.linspace(230, 90, width)[None, :].repeat(height, 0)
+    light[:, width * 3 // 4:] *= 0.6
+    ink = np.ones((height, width))
+    ink[200:204, 50:-50] = 0.2
+    ink[400:404, 50:-50] = 0.85
+    noise = np.random.default_rng(0).normal(0, 1.5, (height, width))
+    gray = (light * ink + noise).clip(0, 255).astype(np.uint8)
+    return cv2.cvtColor(gray, cv2.COLOR_GRAY2BGR)
+
+
+# --- Loading ----------------------------------------------------------------
+
+def test_load_rgb_gives_bgr(tmp_path):
+    halves((255, 0, 0), (0, 0, 255)).save(tmp_path / "a.png")
+    page = imaging.load_page(tmp_path / "a.png")
+    assert page.shape == (20, 40, 3) and page.dtype == np.uint8
+    assert page[5, 5].tolist() == [0, 0, 255]
+    assert page[5, 35].tolist() == [255, 0, 0]
+    assert imaging.count_pages(tmp_path / "a.png") == 1
+
+
+@pytest.mark.parametrize("suffix", [".png", ".tif"])
+def test_load_16_bit(tmp_path, suffix):
+    array = np.full((20, 40), 65535, np.uint16)
+    array[:, 20:] = 32896
+    path = tmp_path / f"deep{suffix}"
+    Image.fromarray(array).save(path)
+    page = imaging.load_page(path)
+    assert page.shape == (20, 40, 3) and page.dtype == np.uint8
+    assert page[5, 5].tolist() == [255] * 3
+    assert page[5, 35].tolist() == [128] * 3
+
+
+def test_load_16_bit_colour(tmp_path):
+    array = np.zeros((20, 40, 3), np.uint16)
+    array[:] = (65535, 32896, 0)
+    cv2.imwrite(str(tmp_path / "deep.png"), array)
+    assert imaging.load_page(tmp_path / "deep.png")[5, 5].tolist() == [255, 128, 0]
+
+
+def test_load_rgba_on_white(tmp_path):
+    array = np.zeros((20, 40, 4), np.uint8)
+    array[:, 20:, 3] = 255
+    Image.fromarray(array).save(tmp_path / "a.png")
+    page = imaging.load_page(tmp_path / "a.png")
+    assert page[5, 5].tolist() == [255] * 3
+    assert page[5, 35].tolist() == [0] * 3
+
+
+def test_load_palette(tmp_path):
+    image = halves((255, 0, 0), (0, 0, 255)).quantize(4)
+    assert image.mode == "P"
+    image.save(tmp_path / "a.png")
+    assert imaging.load_page(tmp_path / "a.png")[5, 5].tolist() == [0, 0, 255]
+    image.save(tmp_path / "b.png", transparency=image.getpixel((5, 5)))
+    page = imaging.load_page(tmp_path / "b.png")
+    assert page[5, 5].tolist() == [255] * 3
+    assert page[5, 35].tolist() == [255, 0, 0]
+
+
+@pytest.mark.parametrize("mode", ["L", "1", "LA"])
+def test_load_gray_modes(tmp_path, mode):
+    halves((255, 255, 255), (0, 0, 0)).convert("L").convert(mode).save(tmp_path / "a.png")
+    page = imaging.load_page(tmp_path / "a.png")
+    assert page.shape == (20, 40, 3)
+    assert page[5, 5].tolist() == [255] * 3 and page[5, 35].tolist() == [0] * 3
+
+
+def test_load_cmyk_jpeg(tmp_path):
+    halves((255, 255, 255), (200, 30, 30)).convert("CMYK").save(tmp_path / "a.jpg", quality=95)
+    page = imaging.load_page(tmp_path / "a.jpg")
+    assert page.shape == (20, 40, 3)
+    assert page[5, 5].min() > 245
+    assert np.abs(page[5, 35].astype(int) - [30, 30, 200]).max() < 15
+
+
+def test_multi_frame_tiff(tmp_path):
+    path = tmp_path / "a.tiff"
+    frames = [Image.new("RGB", (30 + i, 20), (i * 100, 0, 0)) for i in range(3)]
+    frames[0].save(path, save_all=True, append_images=frames[1:])
+    assert imaging.count_pages(path) == 3
+    for i in range(3):
+        page = imaging.load_page(path, i)
+        assert page.shape == (20, 30 + i, 3) and page[0, 0].tolist() == [0, 0, i * 100]
+    with pytest.raises(IndexError):
+        imaging.load_page(path, 3)
+
+
+def test_pdf(tmp_path):
+    path = tmp_path / "a.PDF"
+    with pymupdf.open() as document:
+        document.new_page(width=144, height=288)
+        document.new_page(width=288, height=144).draw_rect((0, 0, 144, 144), fill=(1, 0, 0), color=None)
+        document.save(path)
+    assert imaging.count_pages(path) == 2
+    assert imaging.load_page(path).shape == (800, 400, 3)
+    page = imaging.load_page(path, 1, pdf_dpi=72)
+    assert page.shape == (144, 288, 3)
+    assert page[70, 70].tolist() == [0, 0, 255] and page[70, 200].tolist() == [255] * 3
+    for index in (2, -1):
+        with pytest.raises(IndexError):
+            imaging.load_page(path, index)
+
+
+def test_pdf_with_password(tmp_path):
+    with pymupdf.open() as document:
+        document.new_page()
+        document.save(tmp_path / "a.pdf", encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="x")
+    with pytest.raises(ValueError, match="password"):
+        imaging.count_pages(tmp_path / "a.pdf")
+
+
+@pytest.mark.parametrize("suffix", [".jpg", ".png", ".tif"])
+def test_exif_orientation(tmp_path, suffix):
+    exif = Image.Exif()
+    exif[0x0112] = 6  # shown after turning 90 degrees clockwise
+    path = tmp_path / f"a{suffix}"
+    halves((255, 255, 255), (0, 0, 0)).save(path, exif=exif)
+    page = imaging.load_page(path)
+    assert page.shape == (40, 20, 3)
+    assert page[5, 10].min() > 240 and page[35, 10].max() < 15
+
+
+def test_page_cache(tmp_path, monkeypatch):
+    path = tmp_path / "a.png"
+    Image.new("RGB", (30, 20), "white").save(path)
+    first = imaging.load_page(path)
+    assert imaging.load_page(path) is first
+    assert not first.flags.writeable
+    Image.new("RGB", (31, 20), "black").save(path)
+    os.utime(path, (1, 1))
+    assert imaging.load_page(path).shape == (20, 31, 3)
+    for i in range(12):
+        Image.new("RGB", (30, 20)).save(tmp_path / f"{i}.png")
+        imaging.load_page(tmp_path / f"{i}.png")
+    assert len(imaging._page_cache) == 8
+    monkeypatch.setattr(imaging, "_PAGE_CACHE_BYTES", 4000)
+    Image.new("RGB", (30, 21)).save(tmp_path / "last.png")
+    imaging.load_page(tmp_path / "last.png")
+    assert len(imaging._page_cache) == 2
+
+
+# --- Parameters -------------------------------------------------------------
+
+@pytest.mark.parametrize("params", [None, {}, [], "text", 5])
+def test_normalize_gives_defaults(params):
+    result = imaging.normalize_params(params)
+    assert result == defaults.DEFAULT_PREPROCESS
+    assert result is not defaults.DEFAULT_PREPROCESS
+
+
+@pytest.mark.parametrize("key, value, expected", [
+    ("rotate", "90", 90), ("rotate", 45, 0), ("rotate", [90], 0),
+    ("max_side", -5, 0), ("max_side", "99999", 6000), ("max_side", "1024.0", 1024),
+    ("max_side", "abc", 2048), ("max_side", None, 2048), ("max_side", float("nan"), 2048),
+    ("max_side", 10 ** 400, 2048), ("max_side", float("inf"), 2048),
+    ("flatten_kernel", 52, 53), ("flatten_kernel", 53, 53), ("flatten_kernel", 0, 11),
+    ("flatten_kernel", 200, 201), ("flatten_kernel", 999, 201),
+    ("binarize_block", 4, 5), ("binarize_block", 150, 151), ("binarize_block", 1, 3),
+    ("gamma", 0, 0.2), ("gamma", "1.5", 1.5), ("clip_low", 2, 2.0),
+    ("grayscale", "false", False), ("grayscale", 0, False), ("grayscale", "on", True),
+    ("grayscale", "maybe", True), ("grayscale", None, True), ("binarize", {}, False),
+])
+def test_normalize_values(key, value, expected):
+    result = imaging.normalize_params({key: value, "unknown": 1})
+    assert result == {**defaults.DEFAULT_PREPROCESS, key: expected}
+    assert type(result[key]) is type(expected)
+    assert imaging.normalize_params(result) == result
+
+
+# --- Processing -------------------------------------------------------------
+
+ALL_OFF = {"max_side": 0, "grayscale": False, "flatten_background": False,
+           "autocontrast": False, "clahe": False}
+
+
+def test_defaults_even_out_lighting_and_keep_faint_strokes():
+    page = notebook_page()
+    out = imaging.preprocess(page, None).astype(int)
+    assert out.shape == (1000, 800)
+    for x in (slice(100, 200), slice(400, 500), slice(650, 740)):
+        paper = np.median(out[600:900, x])
+        assert paper > 235
+        assert out[201:203, x].mean() < 60
+        assert paper - out[401:403, x].mean() > 40
+
+
+def test_blank_page_does_not_turn_into_noise():
+    noise = np.random.default_rng(0).normal(220, 2, (600, 400)).clip(0, 255).astype(np.uint8)
+    out = imaging.preprocess(cv2.cvtColor(noise, cv2.COLOR_GRAY2BGR), {"clahe": False})
+    assert out.mean() > 235 and out.std() < 20
+
+
+@pytest.mark.parametrize("degrees, corner", [(0, (0, 0)), (90, (0, -1)), (180, (-1, -1)), (270, (-1, 0))])
+def test_rotate_clockwise(degrees, corner):
+    img = np.zeros((20, 40, 3), np.uint8)
+    img[0, 0] = 255
+    out = imaging.preprocess(img, {**ALL_OFF, "rotate": degrees})
+    assert out.shape == ((40, 20, 3) if degrees in (90, 270) else (20, 40, 3))
+    assert out[corner].min() > 240
+
+
+def test_max_side_only_shrinks():
+    img = np.full((200, 400, 3), 128, np.uint8)
+    assert imaging.preprocess(img, {"max_side": 100}).shape == (50, 100)
+    assert imaging.preprocess(img, {"max_side": 1000}).shape == (200, 400)
+    assert imaging.preprocess(img, {"max_side": 0}).shape == (200, 400)
+
+
+def test_colour_survives():
+    page = notebook_page()
+    page[600:604, 50:400] = (200, 40, 40)
+    out = imaging.preprocess(page, {"grayscale": False})
+    assert out.shape == page.shape
+    b, _, r = out[601:603, 100:300].reshape(-1, 3).mean(0)
+    assert b - r > 50
+
+
+@pytest.mark.parametrize("grayscale", [True, False])
+@pytest.mark.parametrize("block", [30, 31])
+def test_binarize_is_black_and_white(grayscale, block):
+    out = imaging.preprocess(notebook_page(), {
+        "binarize": True, "binarize_block": block, "grayscale": grayscale})
+    assert out.ndim == 2 and set(np.unique(out)) == {0, 255}
+
+
+def test_gamma_direction():
+    img = np.full((20, 20, 3), 128, np.uint8)
+    values = [imaging.preprocess(img, {**ALL_OFF, "grayscale": True, "gamma": g})[0, 0]
+              for g in (0.5, 1, 2)]
+    assert values[0] < values[1] == 128 < values[2]
+
+
+def test_sharpen_and_denoise():
+    page = notebook_page(300, 300)
+    base = {**ALL_OFF, "grayscale": True}
+    plain = imaging.preprocess(page, base)
+    assert imaging.preprocess(page, {**base, "sharpen": 1.5}).std() > plain.std()
+    noisy = imaging.preprocess(page, {**base, "denoise": 10})
+    assert noisy[250:290, 20:60].std() < plain[250:290, 20:60].std()
+
+
+@pytest.mark.parametrize("shape", [(1, 1), (1, 300), (300, 1), (7, 9)])
+@pytest.mark.parametrize("value", [0, 255])
+def test_tiny_and_flat_images(shape, value):
+    img = np.full((*shape, 3), value, np.uint8)
+    for grayscale in (True, False):
+        out = imaging.preprocess(img, {"grayscale": grayscale, "denoise": 5, "sharpen": 1,
+                                       "flatten_kernel": 201, "binarize": False})
+        assert out.shape[:2] == shape and out.dtype == np.uint8
+    assert imaging.preprocess(img[..., 0], {"binarize": True}).shape == shape
+
+
+def test_input_is_not_changed(tmp_path):
+    page = notebook_page(200, 150)
+    page.flags.writeable = False
+    before = page.copy()
+    for params in (None, ALL_OFF, {"grayscale": False, "rotate": 90, "sharpen": 1}):
+        imaging.preprocess(page, params)
+    assert (page == before).all()
+
+
+# --- Output and disk cache --------------------------------------------------
+
+def test_encode_jpeg():
+    page = notebook_page(200, 150)
+    small, large = imaging.encode_jpeg(page, 40), imaging.encode_jpeg(page, 95)
+    assert len(small) < len(large)
+    assert Image.open(io.BytesIO(small)).format == "JPEG"
+    assert decode(imaging.encode_jpeg(page[..., 0])).shape == (200, 150)
+
+
+@pytest.fixture
+def scan(tmp_path):
+    path = tmp_path / "scan.png"
+    cv2.imwrite(str(path), notebook_page(400, 300))
+    return path
+
+
+def test_render_processed_cache(scan, tmp_path, monkeypatch):
+    cache = tmp_path / "cache"
+    data = imaging.render_processed(scan, 0, None, cache_dir=cache)
+    assert data == imaging.render_processed(scan, 0, None)
+    assert decode(data).shape == (400, 300)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(imaging, "load_page", lambda *a, **k: pytest.fail("not cached"))
+        assert imaging.render_processed(scan, 0, {"unknown": 1}, cache_dir=cache) == data
+
+    assert imaging.render_processed(scan, 0, {"gamma": 2}, cache_dir=cache) != data
+    assert imaging.render_processed(scan, 0, {"jpeg_quality": 50}, cache_dir=cache) != data
+    assert len(list(cache.rglob("*.jpg"))) == 3
+    os.utime(scan, (1, 1))
+    imaging.render_processed(scan, 0, None, cache_dir=cache)
+    assert len(list(cache.rglob("*.jpg"))) == 4
+
+
+def test_cache_with_simultaneous_requests(scan, tmp_path):
+    cache = tmp_path / "cache"
+    with ThreadPoolExecutor(8) as pool:
+        results = set(pool.map(
+            lambda _: imaging.render_processed(scan, 0, None, cache_dir=cache), range(24)))
+    assert len(results) == 1
+    files = [p for p in cache.rglob("*") if p.is_file()]
+    assert len(files) == 1 and files[0].read_bytes() in results
+
+
+def test_unwritable_cache_still_renders(scan, tmp_path):
+    (tmp_path / "file").write_text("")
+    data = imaging.render_original(scan, 0, cache_dir=tmp_path / "file" / "cache")
+    assert decode(data) is not None
+
+
+def test_render_original(scan, tmp_path):
+    cache = tmp_path / "cache"
+    assert decode(imaging.render_original(scan, 0, cache_dir=cache)).shape == (400, 300, 3)
+    assert decode(imaging.render_original(scan, 0, max_side=320, rotate=90, cache_dir=cache)).shape == (240, 320, 3)
+    assert decode(imaging.render_original(scan, 0, max_side=5000)).shape == (400, 300, 3)
+    assert len(list(cache.rglob("*.jpg"))) == 2
+
+
+def test_missing_file(tmp_path):
+    with pytest.raises(FileNotFoundError):
+        imaging.render_original(tmp_path / "no.png", 0, cache_dir=tmp_path)
