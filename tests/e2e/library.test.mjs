@@ -45,11 +45,24 @@ test('a scan shows the documents, what was added and unreadable files', async ()
   assert.equal(await page.locator('.document-row').count(), 3);
   assert.deepEqual(await totals(), [12, 12, 0, 0]);
   const pdf = row('notebook-2019.pdf');
-  assert.equal(await pdf.locator('.document-kind').innerText(), 'PDF');
   assert.equal(await pdf.locator('.document-pages').innerText(), '4');
-  assert.equal(await pdf.locator('.document-file').innerText(), 'Found');
+  assert.ok(await pdf.locator('.document-missing').isHidden());
+  assert.match(await pdf.locator('.progress').getAttribute('title'), /^0 of 4 pages are corrected/);
   const id = await pdf.getAttribute('data-document-id');
   assert.equal(await pdf.locator('.document-name a').getAttribute('href'), '#/doc/' + id);
   assert.equal(await pdf.locator('.download-link').getAttribute('href'), `/api/documents/${id}/export.md`);
+
+  // A document continues at the page that was open last.
+  assert.ok(await page.locator('.continue-place').isHidden());
+  assert.equal(await pdf.locator('.continue-link').innerText(), 'Start at page 1');
+  await pdf.locator('.continue-link').click();
+  await page.locator('.next-page').click();
+  await page.locator('.page-count', { hasText: 'of 4' }).waitFor();
+  await page.waitForFunction(() => document.querySelector('.page-number')?.value === '2');
+  await page.locator('#app-nav a[data-route=documents]').click();
+  await waitForText('.continue-place', 'Continue with notebook-2019.pdf at page 2');
+  assert.equal(await pdf.locator('.continue-link').innerText(), 'Continue at page 2');
+  assert.equal(await pdf.locator('.continue-link').getAttribute('href'), `#/doc/${id}/page/2`);
+  assert.ok(!await page.locator('.library-folder').getAttribute('open'), 'the upload form is folded away');
   assert.deepEqual(page.problems, []);
 });

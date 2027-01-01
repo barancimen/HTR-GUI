@@ -3,9 +3,10 @@
 
 import { get, post } from '../api.js';
 import { attempt, clear, h, toast } from '../dom.js';
+import { continueAddress, continueText, lastDocument, placeIn } from '../place.js';
+import { documentLabel } from './document-select.js';
 
 const POLL_MS = 3000;
-const KINDS = { pdf: 'PDF', tiff: 'TIFF', images: 'Folder of images' };
 const ACCEPT = '.pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff';
 
 const count = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
@@ -16,6 +17,7 @@ export async function mount(container) {
   let request = 0;
   let pollFailed = false;
   let documents = [];
+  let shown = false;
   const busy = new Set();
   const rows = new Map();
 
@@ -43,41 +45,44 @@ export async function mount(container) {
   const exportButton = button('Write all documents to Markdown files', 'export-button', exportAll);
   const exportResult = h('p', { class: 'export-result', role: 'status', hidden: true });
 
+  const resume = h('p', { class: 'continue-place', hidden: true });
+  const folder = h('details', { class: 'library-folder' },
+    h('summary', null, 'Add scans'),
+    h('p', { class: 'scan-folder' },
+      h('span', null, 'Scans are read from the folder ', h('code', { class: 'library-dir' }, settings.library_dir),
+        '. Put new files into it and scan it again, or upload them here.'),
+      ' ', scanButton),
+    h('form', { class: 'upload-form', onsubmit: (event) => { event.preventDefault(); run(uploadButton, upload); } },
+      h('p', null, h('label', { for: 'upload-files' }, 'PDF or image files to add'), ' ', fileInput),
+      h('p', null, h('label', { for: 'upload-folder' }, 'Folder to put them in (optional)'), ' ', folderInput),
+      h('p', null, uploadButton)),
+    scanResult);
+
   const tableBody = h('tbody');
   const emptyMessage = h('p', { class: 'empty', hidden: true },
     'There are no documents yet. Put your scans into the folder above and scan it, or upload them here.');
   const table = h('table', { class: 'documents-table', hidden: true },
     h('thead', null, h('tr', null,
-      ['Document', 'Kind', 'Pages', 'New', 'Transcribed', 'Corrected', 'File', 'Actions']
+      ['Document', 'Progress', 'Pages', 'New', 'Transcribed', 'Corrected', 'Actions']
         .map((label) => h('th', { scope: 'col' }, label)))),
     tableBody);
 
   container.append(h('div', { class: 'library-view' },
-    h('h1', null, 'Documents'),
-    credential.configured ? null : h('p', { class: 'credential-notice' },
-      'Transcription needs a Google API key. ', h('a', { href: '#/settings' }, 'Add a key in the settings'), '.'),
-    h('section', { class: 'library-folder' },
-      h('h2', null, 'Scans'),
-      h('p', { class: 'scan-folder' },
-        h('span', null, 'Scans are read from the folder ', h('code', { class: 'library-dir' }, settings.library_dir), '.'),
-        ' ', scanButton),
-      h('form', { class: 'upload-form', onsubmit: (event) => { event.preventDefault(); run(uploadButton, upload); } },
-        h('p', null, h('label', { for: 'upload-files' }, 'PDF or image files to add'), ' ', fileInput),
-        h('p', null, h('label', { for: 'upload-folder' }, 'Folder to put them in (optional)'), ' ', folderInput),
-        h('p', null, uploadButton)),
-      scanResult),
-    h('section', { class: 'library-progress' },
-      h('h2', null, 'Progress'),
+    h('div', { class: 'library-head' },
+      h('h1', null, 'Documents'),
       h('dl', { class: 'totals' },
         h('div', null, h('dt', null, 'Pages'), totals.pages),
         h('div', null, h('dt', null, 'New'), totals.new),
         h('div', null, h('dt', null, 'Transcribed'), totals.transcribed),
-        h('div', null, h('dt', null, 'Corrected'), totals.corrected)),
-      h('div', { class: 'library-actions' },
-        transcribeAllButton, ' ', nextReviewButton, ' ', nextUncertainButton, ' ', exportButton),
-      exportResult),
-    h('section', { class: 'library-documents' },
-      h('h2', null, 'All documents'), emptyMessage, table)));
+        h('div', null, h('dt', null, 'Corrected'), totals.corrected))),
+    credential.configured ? null : h('p', { class: 'credential-notice' },
+      'Transcription needs a Google API key. ', h('a', { href: '#/settings' }, 'Add a key in the settings'), '.'),
+    resume,
+    h('div', { class: 'library-actions' },
+      transcribeAllButton, ' ', nextReviewButton, ' ', nextUncertainButton, ' ', exportButton),
+    exportResult,
+    folder,
+    h('section', { class: 'library-documents' }, emptyMessage, table)));
 
   // --- Buttons ---
 
@@ -142,9 +147,18 @@ export async function mount(container) {
   }
 
   function show() {
+    // With nothing to show yet, adding scans is the thing to do.
+    if (!shown) folder.open = documents.length === 0;
+    shown = true;
     totals.pages.textContent = sum((doc) => doc.page_count);
     for (const status of ['new', 'transcribed', 'corrected']) {
       totals[status].textContent = sum((doc) => doc.counts[status]);
+    }
+    const last = lastDocument(documents);
+    resume.hidden = !last;
+    if (last) {
+      clear(resume).append(h('a', { class: 'continue-link', href: continueAddress(last) },
+        `Continue with ${documentLabel(last)} at page ${placeIn(last.id)}`));
     }
     const ids = new Set(documents.map((doc) => doc.id));
     for (const [id, row] of rows) {
@@ -165,33 +179,48 @@ export async function mount(container) {
 
   function makeRow(doc) {
     const link = h('a', { href: `#/doc/${doc.id}` });
+    const missing = h('span', { class: 'document-missing', hidden: true }, 'The file is missing.');
+    const bars = {
+      corrected: h('span', { class: 'progress-corrected' }),
+      transcribed: h('span', { class: 'progress-transcribed' }),
+    };
+    const progress = h('div', { class: 'progress', role: 'img' }, Object.values(bars));
     const cell = (name) => h('td', { class: 'document-' + name });
     const cells = {
-      kind: cell('kind'), pages: cell('pages'), new: cell('new'),
-      transcribed: cell('transcribed'), corrected: cell('corrected'), file: cell('file'),
+      pages: cell('pages'), new: cell('new'), transcribed: cell('transcribed'), corrected: cell('corrected'),
     };
+    const go = h('a', { class: 'continue-link' });
     const transcribe = button('Transcribe new pages', 'transcribe-document-button', async () => {
       reportQueued(await post('/transcribe', { document_id: doc.id, only_new: true }));
       await refresh();
     });
     const node = h('tr', { class: 'document-row', dataset: { documentId: doc.id } },
-      h('th', { scope: 'row', class: 'document-name' }, link),
+      h('th', { scope: 'row', class: 'document-name' }, link, ' ', missing),
+      h('td', { class: 'document-progress' }, progress),
       Object.values(cells),
-      h('td', { class: 'document-actions' }, transcribe, ' ',
+      h('td', { class: 'document-actions' }, go, ' ', transcribe, ' ',
         h('a', { class: 'download-link', href: `/api/documents/${doc.id}/export.md` }, 'Download as Markdown')));
     const row = {
       node, transcribe, doc,
       update(next) {
         row.doc = next;
+        const { counts } = next;
         link.textContent = next.name;
         link.title = next.path;
-        cells.kind.textContent = KINDS[next.kind] || next.kind;
-        cells.pages.textContent = next.page_count;
-        for (const status of ['new', 'transcribed', 'corrected']) {
-          cells[status].textContent = next.counts[status];
-        }
-        cells.file.textContent = next.missing ? 'Missing' : 'Found';
+        missing.hidden = !next.missing;
         node.classList.toggle('missing', next.missing);
+        for (const [status, bar] of Object.entries(bars)) {
+          bar.style.width = `${(100 * counts[status]) / Math.max(next.page_count, 1)}%`;
+        }
+        const done = `${counts.corrected} of ${count(next.page_count, 'page')} `
+          + `${counts.corrected === 1 ? 'is' : 'are'} corrected, and ${counts.transcribed} more `
+          + `${counts.transcribed === 1 ? 'is' : 'are'} transcribed.`;
+        progress.title = done;
+        progress.setAttribute('aria-label', done);
+        cells.pages.textContent = next.page_count;
+        for (const status of ['new', 'transcribed', 'corrected']) cells[status].textContent = counts[status];
+        go.href = continueAddress(next);
+        go.textContent = continueText(next);
       },
     };
     return row;

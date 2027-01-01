@@ -74,7 +74,7 @@ label:has(input:disabled) { color: var(--muted); }
   display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-block: 12px;
 }
 label { max-width: 100%; }
-.view > section:not(.page-view,.document-view,.library-view), .library-view > section,
+.view > section:not(.page-view,.document-view,.library-view),
 .page-selection, .page-list, .examples-styles, .examples-pages, .search-document {
   border-top: 1px solid var(--line); margin-top: 1.3rem; padding-top: 1rem;
 }
@@ -100,9 +100,19 @@ dd { margin: 0; }
 .upload-form input, .upload-button { display: block; width: 100%; height: 2.15rem; }
 .upload-form input { margin-top: 5px; }
 .upload-form label { font-size: .94rem; }
-.totals, .library-actions { display: grid; grid-template-columns: repeat(4, 1fr); gap: 8px; align-items: stretch; }
-.totals { font-variant-numeric: tabular-nums; margin: 0 0 .75rem; }
-.totals dd { font-size: 1.45rem; }
+.library-head { display: flex; flex-wrap: wrap; align-items: baseline; gap: 0 2.5rem; margin-bottom: .5rem; }
+.library-head h1 { margin: 0; }
+.totals { display: flex; flex-wrap: wrap; gap: 0 1.8rem; margin: 0; font-variant-numeric: tabular-nums; }
+.totals div { display: flex; align-items: baseline; gap: .45rem; }
+.totals dd { font-size: 1.25rem; }
+.library-actions { margin-block: 8px 12px; }
+.continue-place .continue-link, .document-continue .continue-link { font-weight: bold; }
+.library-folder { border-bottom: 1px solid var(--line); }
+.progress { display: flex; min-width: 6rem; height: .6rem; border: 1px solid var(--edge); }
+.progress-corrected { background: var(--ink); }
+.progress-transcribed { background: var(--edge); }
+.document-progress { width: 16%; }
+.document-missing { color: var(--danger); font-weight: normal; }
 .style-form, .examples-actions { border-top: 1px solid var(--line); padding-top: 14px; }
 .page-filters { margin-top: 1.5rem; }
 .page-filters h2 { margin: 0 12px 0 0; }
@@ -123,7 +133,10 @@ tbody tr:last-child > * { border-bottom: none; }
 .jobs-counts td { font-size: 1.4rem; }
 .page-thumb { display: block; object-fit: contain; background: var(--soft); }
 .document-name, .page-link { font-weight: bold; }
-.document-actions button { margin-right: 8px; }
+.documents-table :is(th,td) { padding-block: 6px; }
+.document-actions :is(button,.continue-link) { margin-right: 8px; }
+.document-actions button { padding-block: .2em; }
+.continue-link { white-space: nowrap; }
 .download-link { white-space: nowrap; }
 
 /* Split workspace: the scan and the text get the whole window. */
@@ -194,7 +207,6 @@ details[open] { padding-bottom: 12px; }
   #app-nav { justify-content: space-between; column-gap: 8px; }
   #app-nav a { font-size: .9rem; padding-block: 8px 6px; }
   #app-main { padding-block: 1rem; }
-  .totals, .library-actions { grid-template-columns: 1fr 1fr; }
   .scan-folder, .upload-form { grid-template-columns: 1fr; gap: 8px; }
   .scan-folder span { grid-column: auto; }
   .selection-helpers, .selection-actions { display: grid; grid-template-columns: 1fr 1fr; align-items: stretch; }
