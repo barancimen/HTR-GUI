@@ -83,6 +83,19 @@ export function createEditor({ parent, doc = '', uncertainRegex = '', onChange, 
     return true;
   }
 
+  // lineNumber counts from 1. Numbers outside the text go to its nearest line.
+  function gotoLine(lineNumber) {
+    const { doc } = view.state;
+    const number = Math.min(Math.max(Math.trunc(lineNumber) || 1, 1), doc.lines);
+    const { from } = doc.line(number);
+    view.dispatch({
+      selection: EditorSelection.cursor(from),
+      effects: EditorView.scrollIntoView(from, { y: 'center' }),
+      userEvent: 'select',
+    });
+    view.focus();
+  }
+
   // These keys are always handled, so that Alt+Arrow never moves a line.
   const markKeys = [
     { key: 'Alt-ArrowDown', run: () => (nextUncertain(), true) },
@@ -164,6 +177,7 @@ export function createEditor({ parent, doc = '', uncertainRegex = '', onChange, 
     nextUncertain,
     prevUncertain,
     acceptUncertain,
+    gotoLine,
     setReadOnly(value) {
       view.dispatch({
         effects: readOnly.reconfigure(value ? EditorState.readOnly.of(true) : []),

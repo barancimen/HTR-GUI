@@ -114,6 +114,25 @@ const tests = {
     assert.equal(await page.evaluate(() => document.querySelector('.cm-scroller').scrollTop), 0);
   },
 
+  async 'goes to a line'() {
+    await load(`${'line\n'.repeat(299)}target\n${'line\n'.repeat(300)}`);
+    await page.evaluate(() => document.activeElement.blur());
+    await call('gotoLine', 300);
+    await type('X');
+    assert.equal((await value()).split('\n')[299], 'Xtarget');
+    await page.waitForTimeout(200);
+    const host = await page.locator('.editor-host').boundingBox();
+    const line = await page.locator('.cm-line', { hasText: 'Xtarget' }).boundingBox();
+    const middle = line.y + line.height / 2 - host.y;
+    assert.ok(Math.abs(middle - host.height / 2) < 40, `line is at ${middle}`);
+    await load('a\nb');
+    await call('gotoLine', 99);
+    await type('X');
+    await call('gotoLine', 0);
+    await type('Y');
+    assert.equal(await value(), 'Ya\nXb');
+  },
+
   async 'accepts both forms of mark'() {
     await load('x {?abc?} y {??} z', 'x {?');
     assert.equal(await call('acceptUncertain'), true);
