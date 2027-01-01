@@ -1,11 +1,16 @@
-// One document: its pages, and actions on many pages at once.
+// One document: all its pages on one screen, and actions on many pages at once.
 
 import { get, imageUrl, patch, post } from '../api.js';
 import { attempt, h, toast } from '../dom.js';
+import { continueAddress, continueText } from '../place.js';
+import { recall, remember } from '../storage.js';
+import { createDocumentSelect } from './document-select.js';
 
 const POLL_MS = 3000;
 const STATUSES = { new: 'New', transcribed: 'Transcribed', corrected: 'Corrected' };
-const JOBS = { queued: 'Waiting', running: 'Running', error: 'Failed' };
+const JOBS = {
+  queued: 'waiting in the queue', running: 'being transcribed', error: 'the last transcription failed',
+};
 
 const count = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 const pagesWere = (n) => count(n, 'page was', 'pages were');
@@ -19,9 +24,12 @@ export async function mount(container, { params }) {
   let doc = null;
   let anchor = null; // the page whose box was clicked last, for shift+click
   let thumbKey = Date.now(); // the rotation may have changed since the last visit
+  let withScans = recall('htr.pages') === 'scans';
   const busy = new Set();
-  const rows = new Map(); // page id -> row
+  const cells = new Map(); // page id -> cell
   const selected = new Set(); // page ids
+
+  const documents = await get('/documents');
 
   // --- Parts of the page ---
 
@@ -29,6 +37,7 @@ export async function mount(container, { params }) {
   const counts = h('p', { class: 'document-counts' });
   const missingNotice = h('p', { class: 'missing-notice', hidden: true },
     'The file of this document is missing from the scans folder. Put it back and scan the folder again.');
+  const continueLink = h('a', { class: 'continue-link' });
   const transcribeNewButton = button('Transcribe new pages', 'transcribe-new-button', () => transcribe(
     { document_id: params.id, only_new: true }));
   const resetImageButton = button('Remove these image settings', 'reset-image-settings-button', resetImageSettings);
@@ -39,14 +48,27 @@ export async function mount(container, { params }) {
     h('option', { value: '' }, 'All'),
     Object.entries(STATUSES).map(([value, label]) => h('option', { value }, label)));
   const styleFilter = h('select', { id: 'filter-style', onchange: applyFilters });
+  const uncertainFilter = h('input', { type: 'checkbox', id: 'filter-uncertain', onchange: applyFilters });
+  const failedFilter = h('input', { type: 'checkbox', id: 'filter-failed', onchange: applyFilters });
+  const pageInput = h('input', {
+    type: 'text', inputmode: 'numeric', size: 4, autocomplete: 'off', class: 'page-number-input',
+  });
+  const layouts = [['numbers', 'Numbers'], ['scans', 'Scans']].map(([value, label]) => h('label', null,
+    h('input', {
+      type: 'radio', name: 'pages-layout', value, checked: (value === 'scans') === withScans,
+      onchange() { showScans(value === 'scans'); },
+    }), ' ', label));
 
-  const selectionCount = h('p', { class: 'selection-count', role: 'status' });
-  const styleInput = h('input', { type: 'text', id: 'style-name', list: 'style-names', autocomplete: 'off' });
+  const selectionCount = h('span', { class: 'selection-count', role: 'status' });
+  const styleInput = h('input', {
+    type: 'text', id: 'style-name', list: 'style-names', autocomplete: 'off',
+    title: 'A style is a name you give to a kind of handwriting, such as pencil or fast notes. '
+      + 'It lets you choose example pages for each kind.',
+  });
   const styleList = h('datalist', { id: 'style-names' });
   const setStyleButton = button('Set the style', 'set-style-button', setStyle);
   const selectionButtons = [
-    button('Transcribe the selected pages', 'transcribe-selected-button',
-      () => transcribe({ page_ids: [...selected] })),
+    button('Transcribe', 'transcribe-selected-button', () => transcribe({ page_ids: [...selected] })),
     button('Mark as corrected', 'mark-corrected-button',
       () => change({ status: 'corrected' }, 'marked as corrected')),
     button('Mark as not corrected', 'mark-not-corrected-button',
@@ -56,52 +78,56 @@ export async function mount(container, { params }) {
     button('Stop using as examples', 'stop-examples-button',
       () => change({ is_example: false }, 'removed from the examples')),
   ];
+  selectionButtons[3].title = 'Only examples that are marked as corrected are sent to the model.';
   const clearStyleButton = button('Clear the style', 'clear-style-button',
     () => change({ style: '' }, 'left without a style'));
+  const selectionBar = h('div', { class: 'selection-bar', hidden: true },
+    selectionCount,
+    selectionButtons.slice(),
+    h('form', { class: 'style-form', onsubmit: (event) => { event.preventDefault(); run(setStyleButton, setStyle); } },
+      h('label', { for: 'style-name' }, 'Style'), styleInput, styleList, setStyleButton, clearStyleButton),
+    h('button', { type: 'button', class: 'clear-selection-button', onclick: () => selectShown(() => false) },
+      'Select none'));
   selectionButtons.push(setStyleButton, clearStyleButton);
 
-  const tableBody = h('tbody');
-  const table = h('table', { class: 'pages-table' },
-    h('thead', null, h('tr', null,
-      ['Select', 'Scan', 'Page', 'Status', 'Style', 'Example', 'Uncertain marks', 'Queue', 'Notes']
-        .map((label) => h('th', { scope: 'col' }, label)))),
-    tableBody);
+  const grid = h('div', { class: 'page-grid' });
   const noMatches = h('p', { class: 'empty', hidden: true }, 'No pages match these filters.');
 
   const selectButton = (label, className, matches) => h('button', {
     type: 'button', class: className, onclick: () => selectShown(matches),
   }, label);
+  const sample = (status) => h('span', { class: 'page-cell', dataset: { status } }, STATUSES[status]);
 
   const view = h('div', { class: 'document-view' },
-    h('p', null, h('a', { class: 'back-link', href: '#/' }, 'Back to all documents')),
-    title, counts, missingNotice,
-    h('p', { class: 'document-actions' }, transcribeNewButton, ' ',
-      h('a', { class: 'download-link', href: `/api/documents/${params.id}/export.md` }, 'Download as Markdown')),
+    h('p', { class: 'document-nav' },
+      h('a', { class: 'back-link', href: '#/' }, 'Back to all documents'),
+      h('label', null, 'Go to ', createDocumentSelect(documents, params.id, (chosen) => `#/doc/${chosen.id}`))),
+    h('div', { class: 'document-head' }, title, counts,
+      h('span', { class: 'document-actions document-continue' }, continueLink, transcribeNewButton,
+        h('a', { class: 'download-link', href: `/api/documents/${params.id}/export.md` }, 'Download as Markdown'))),
+    missingNotice,
     imageNotice,
-    h('section', { class: 'page-filters' },
-      h('h2', null, 'Pages to show'),
-      h('label', { for: 'filter-status' }, 'Status'), ' ', statusFilter, ' ',
-      h('label', { for: 'filter-style' }, 'Style'), ' ', styleFilter),
-    h('section', { class: 'page-selection' },
-      h('h2', null, 'Selected pages'),
-      h('p', { class: 'selection-help' },
-        'These buttons choose among the pages shown below. To select a range, click one box and then hold Shift and click another.'),
-      h('div', { class: 'selection-helpers' },
-        selectButton('Select all', 'select-all-button', () => true), ' ',
-        selectButton('Select none', 'select-none-button', () => false), ' ',
-        selectButton('Select all new', 'select-new-button', (page) => page.status === 'new'), ' ',
-        selectButton('Select all transcribed', 'select-transcribed-button', (page) => page.status === 'transcribed'), ' ',
-        selectButton('Select all corrected', 'select-corrected-button', (page) => page.status === 'corrected')),
-      selectionCount,
-      h('div', { class: 'selection-actions' },
-        selectionButtons.slice(0, 5).flatMap((node) => [node, ' '])),
-      h('p', { class: 'example-help' }, 'Only examples that are marked as corrected are sent to the model.'),
-      h('form', { class: 'style-form', onsubmit: (event) => { event.preventDefault(); run(setStyleButton, setStyle); } },
-        h('p', { class: 'style-help' },
-          'A style is a name you give to a kind of handwriting, such as pencil or fast notes. It lets you choose example pages for each kind.'),
-        h('label', { for: 'style-name' }, 'Style'), ' ', styleInput, styleList, ' ',
-        setStyleButton, ' ', clearStyleButton)),
-    h('section', { class: 'page-list' }, h('h2', null, 'Pages'), noMatches, table));
+    h('div', { class: 'page-filters' },
+      h('label', null, 'Status ', statusFilter),
+      h('label', null, 'Style ', styleFilter),
+      h('label', null, uncertainFilter, ' With uncertain marks'),
+      h('label', null, failedFilter, ' Failed'),
+      h('form', { class: 'page-jump', onsubmit: goToPage }, h('label', null, 'Go to page ', pageInput)),
+      h('span', { class: 'pages-layout', role: 'radiogroup', 'aria-label': 'How the pages are shown' }, layouts)),
+    h('div', { class: 'selection-helpers', title: 'To select a range, click one box, then hold Shift and click another.' },
+      h('span', null, 'Select'),
+      selectButton('All', 'select-all-button', () => true),
+      selectButton('None', 'select-none-button', () => false),
+      selectButton('New', 'select-new-button', (page) => page.status === 'new'),
+      selectButton('Transcribed', 'select-transcribed-button', (page) => page.status === 'transcribed'),
+      selectButton('Corrected', 'select-corrected-button', (page) => page.status === 'corrected'),
+      h('span', { class: 'grid-legend' },
+        sample('new'), sample('transcribed'), sample('corrected'),
+        h('span', null, h('span', { class: 'page-uncertain' }, '3'), ' uncertain marks'),
+        h('span', null, h('span', { class: 'page-example' }, '\u2605'), ' example'),
+        h('span', { class: 'page-cell', dataset: { job: 'queued' } }, 'In the queue'),
+        h('span', { class: 'page-cell', dataset: { job: 'error' } }, 'Failed'))),
+    noMatches, grid, selectionBar);
 
   // --- Buttons ---
 
@@ -159,81 +185,101 @@ export async function mount(container, { params }) {
     styleList.replaceChildren(...styles.map((value) => h('option', { value })));
   }
 
-  // Rows are kept and only changed where a page changed, so that a reload
-  // does not move the list or load the pictures again.
+  // Cells are kept and only changed where a page changed, so that a reload
+  // does not move the grid or load the pictures again.
   function show() {
     title.textContent = doc.name;
     counts.textContent = `${count(doc.page_count, 'page')}: ${doc.counts.new} new, `
       + `${doc.counts.transcribed} transcribed, ${doc.counts.corrected} corrected.`;
     missingNotice.hidden = !doc.missing;
     imageNotice.hidden = doc.preprocess === null;
+    continueLink.href = continueAddress(doc);
+    continueLink.textContent = continueText(doc);
+    pageInput.title = `Type a page number from 1 to ${doc.page_count} and press Enter`;
 
     const ids = new Set(doc.pages.map((page) => page.id));
-    for (const [id, row] of rows) {
+    for (const [id, cell] of cells) {
       if (ids.has(id)) continue;
-      row.node.remove();
-      rows.delete(id);
+      cell.node.remove();
+      cells.delete(id);
       selected.delete(id);
     }
-    let next = tableBody.firstChild;
+    let next = grid.firstChild;
     for (const page of doc.pages) {
-      let row = rows.get(page.id);
-      if (!row) rows.set(page.id, row = makeRow(page));
-      row.update(page);
-      if (row.node === next) next = next.nextSibling;
-      else tableBody.insertBefore(row.node, next);
+      let cell = cells.get(page.id);
+      if (!cell) cells.set(page.id, cell = makeCell(page));
+      cell.update(page);
+      if (cell.node === next) next = next.nextSibling;
+      else grid.insertBefore(cell.node, next);
     }
+    grid.classList.toggle('with-scans', withScans);
     updateStyleFilter();
     applyFilters();
   }
 
-  function makeRow(page) {
+  // A cell says everything about its page in a small space: the shade is the
+  // status, and the rest is in the words shown when the cell is pointed at.
+  function makeCell(page) {
     const href = `#/page/${page.id}`;
     const checkbox = h('input', { type: 'checkbox', class: 'page-checkbox', onclick: (event) => toggle(page.id, event) });
-    const scan = h('td', { class: 'page-scan' });
-    const number = h('a', { href });
-    const cell = (name) => h('td', { class: 'page-' + name });
-    const cells = {
-      status: cell('status'), style: cell('style'), example: cell('example'),
-      uncertain: cell('uncertain'), job: cell('job'), notes: cell('notes'),
-    };
-    const node = h('tr', { class: 'page-row', dataset: { pageId: page.id } },
-      h('td', { class: 'page-select' }, checkbox), scan,
-      h('th', { scope: 'row', class: 'page-number' }, number), Object.values(cells));
+    const scan = h('a', { class: 'page-scan', href, tabindex: '-1' });
+    const number = h('a', { class: 'page-number', href });
+    const uncertain = h('span', { class: 'page-uncertain' });
+    const example = h('span', { class: 'page-example' }, '\u2605');
+    const caption = h('span', { class: 'page-caption' });
+    const node = h('div', { class: 'page-cell', dataset: { pageId: page.id } },
+      scan, h('span', { class: 'page-line' }, checkbox, number, uncertain, example), caption);
     let shown = '';
-    const row = {
+    const cell = {
       node, checkbox, page,
       update(next) {
-        row.page = next;
+        cell.page = next;
         const state = JSON.stringify(next);
-        if (state === shown) return;
-        shown = state;
-        node.dataset.status = next.status;
-        node.classList.toggle('missing', next.missing);
-        checkbox.setAttribute('aria-label', `Select page ${next.page_number}`);
-        number.textContent = next.page_number;
-        number.title = next.source_file;
-        showScan(next);
-        cells.status.textContent = STATUSES[next.status];
-        cells.style.textContent = next.style;
-        cells.example.textContent = next.is_example ? 'Yes' : '';
-        cells.uncertain.textContent = next.uncertain_count || '';
-        cells.job.textContent = JOBS[next.job_status] || '';
-        cells.notes.textContent = next.missing ? 'The scan is missing.' : '';
+        if (state !== shown) {
+          shown = state;
+          const marks = next.uncertain_count;
+          const facts = [
+            STATUSES[next.status].toLowerCase(),
+            next.style && `style ${next.style}`,
+            marks && count(marks, 'uncertain mark'),
+            next.is_example && 'used as an example',
+            JOBS[next.job_status],
+            next.missing && 'the scan is missing',
+          ].filter(Boolean);
+          node.dataset.status = next.status;
+          node.dataset.job = next.job_status || '';
+          node.classList.toggle('missing', next.missing);
+          node.title = `Page ${next.page_number}: ${facts.join(', ')}`;
+          checkbox.setAttribute('aria-label', `Select page ${next.page_number}`);
+          number.textContent = next.page_number;
+          uncertain.textContent = marks || '';
+          uncertain.hidden = !marks;
+          example.hidden = !next.is_example;
+          caption.textContent = facts.slice(0, next.style ? 2 : 1).join(', ');
+        }
+        cell.showScan();
       },
-      refreshThumb() { scan.replaceChildren(); showScan(row.page); },
+      // The picture is only asked for when scans are shown.
+      showScan(again = false) {
+        if (!withScans) return;
+        const wanted = cell.page.missing ? 'none' : 'image';
+        if (!again && scan.dataset.shows === wanted) return;
+        scan.dataset.shows = wanted;
+        // "loading" has to be set before "src" to have an effect.
+        scan.replaceChildren(cell.page.missing ? 'No scan' : h('img', {
+          class: 'page-thumb', loading: 'lazy', width: 120, height: 160,
+          alt: `Scan of page ${cell.page.page_number}`, src: imageUrl(cell.page.id, 'thumb', null, thumbKey),
+        }));
+      },
     };
-    function showScan(next) {
-      const wanted = next.missing ? 'none' : 'image';
-      if (scan.firstChild && scan.dataset.shows === wanted) return;
-      scan.dataset.shows = wanted;
-      // "loading" has to be set before "src" to have an effect.
-      scan.replaceChildren(h('a', { href, tabindex: '-1' }, next.missing ? 'Open' : h('img', {
-        class: 'page-thumb', loading: 'lazy', width: 120, height: 160,
-        alt: `Scan of page ${next.page_number}`, src: imageUrl(next.id, 'thumb', null, thumbKey),
-      })));
-    }
-    return row;
+    return cell;
+  }
+
+  function showScans(wanted) {
+    withScans = wanted;
+    remember('htr.pages', wanted ? 'scans' : 'numbers');
+    grid.classList.toggle('with-scans', withScans);
+    for (const cell of cells.values()) cell.showScan();
   }
 
   // --- Filters ---
@@ -258,25 +304,38 @@ export async function mount(container, { params }) {
     const status = statusFilter.value;
     const style = styleFilter.value;
     let shown = 0;
-    for (const { page, node } of rows.values()) {
+    for (const { page, node } of cells.values()) {
       const matches = (!status || page.status === status)
-        && (style === 'all' || page.style === (style === 'none' ? '' : style.slice(1)));
+        && (style === 'all' || page.style === (style === 'none' ? '' : style.slice(1)))
+        && (!uncertainFilter.checked || page.uncertain_count > 0)
+        && (!failedFilter.checked || page.job_status === 'error');
       if (node.hidden === matches) node.hidden = !matches;
       if (matches) shown += 1;
     }
     noMatches.hidden = shown > 0;
-    table.hidden = shown === 0;
+    grid.hidden = shown === 0;
     showSelection();
   }
 
-  const shownRows = () => doc.pages.map((page) => rows.get(page.id)).filter((row) => !row.node.hidden);
+  const shownCells = () => doc.pages.map((page) => cells.get(page.id)).filter((cell) => !cell.node.hidden);
+
+  function goToPage(event) {
+    event.preventDefault();
+    const typed = Number.parseInt(pageInput.value, 10);
+    if (!Number.isFinite(typed) || !doc.pages.length) {
+      pageInput.select();
+      return;
+    }
+    const wanted = Math.min(Math.max(typed, 1), doc.pages.length);
+    location.hash = `#/page/${doc.pages[wanted - 1].id}`;
+  }
 
   // --- Selection ---
 
   function selectShown(matches) {
     selected.clear();
     anchor = null;
-    for (const { page } of shownRows()) if (matches(page)) selected.add(page.id);
+    for (const { page } of shownCells()) if (matches(page)) selected.add(page.id);
     showSelection();
   }
 
@@ -284,7 +343,7 @@ export async function mount(container, { params }) {
     const on = event.target.checked;
     let ids = [id];
     if (event.shiftKey && anchor !== null) {
-      const order = shownRows().map((row) => row.page.id);
+      const order = shownCells().map((cell) => cell.page.id);
       const from = order.indexOf(anchor);
       const to = order.indexOf(id);
       if (from >= 0) ids = order.slice(Math.min(from, to), Math.max(from, to) + 1);
@@ -297,15 +356,17 @@ export async function mount(container, { params }) {
     showSelection();
   }
 
+  // The actions on the selected pages only take up room while pages are selected.
   function showSelection() {
     let hidden = 0;
-    for (const [id, { checkbox, node }] of rows) {
+    for (const [id, { checkbox, node }] of cells) {
       const on = selected.has(id);
       if (checkbox.checked !== on) checkbox.checked = on;
       if (on && node.hidden) hidden += 1;
     }
     selectionCount.textContent = `${count(selected.size, 'page is', 'pages are')} selected.`
       + (hidden ? ` ${count(hidden, 'of them is', 'of them are')} hidden by the filters and will be changed too.` : '');
+    selectionBar.hidden = selected.size === 0;
     updateButtons();
   }
 
@@ -341,7 +402,7 @@ export async function mount(container, { params }) {
   async function resetImageSettings() {
     await patch(url, { preprocess: null });
     thumbKey = Date.now();
-    for (const row of rows.values()) row.refreshThumb();
+    for (const cell of cells.values()) cell.showScan(true);
     toast('The image settings of this document were removed.');
     await load();
   }

@@ -23,7 +23,7 @@ before(async () => {
     if (message.type() === 'error' && !message.location().url.endsWith('/favicon.ico')) page.problems.push(message.text());
   });
   await page.goto(`${app.baseUrl}/#/doc/${doc.id}`);
-  await page.locator('.page-row').first().waitFor();
+  await page.locator('.page-cell').first().waitFor();
 });
 
 after(async () => {
@@ -32,7 +32,7 @@ after(async () => {
 });
 
 const text = (selector) => page.locator(selector).innerText();
-const column = (name) => page.locator(`.page-row:not([hidden]) .page-${name}`).allInnerTexts();
+const numbers = () => page.locator('.page-grid .page-cell:not([hidden]) .page-number').allInnerTexts();
 const pagesNow = async () => (await app.api('GET', '/documents/' + doc.id)).pages;
 
 test('the document and its pages are shown', async () => {
@@ -40,14 +40,37 @@ test('the document and its pages are shown', async () => {
   assert.match(await text('.document-counts'), /5 pages: 5 new, 0 transcribed, 0 corrected/);
   assert.equal(await page.locator('.back-link').getAttribute('href'), '#/');
   assert.equal(await page.locator('.download-link').getAttribute('href'), `/api/documents/${doc.id}/export.md`);
-  assert.deepEqual(await column('number'), ['1', '2', '3', '4', '5']);
+  assert.equal(await page.locator('.document-view .continue-link').getAttribute('href'), `#/doc/${doc.id}/page/1`);
+  assert.deepEqual(await numbers(), ['1', '2', '3', '4', '5']);
   const pages = await pagesNow();
-  const first = page.locator('.page-row').first();
-  assert.equal(await first.locator('.page-scan a').getAttribute('href'), '#/page/' + pages[0].id);
-  assert.equal(await first.locator('.page-number a').getAttribute('href'), '#/page/' + pages[0].id);
-  const thumb = first.locator('.page-thumb');
-  assert.equal(await thumb.getAttribute('loading'), 'lazy');
-  await page.waitForFunction(() => document.querySelector('.page-thumb').naturalWidth > 0);
+  const first = page.locator('.page-grid .page-cell').first();
+  assert.equal(await first.locator('.page-number').getAttribute('href'), '#/page/' + pages[0].id);
+  assert.equal(await first.getAttribute('data-status'), 'new');
   assert.equal(await page.locator('.image-settings-notice').isHidden(), true);
+
+  // The scans are only loaded when they are asked for.
+  assert.equal(await page.locator('.page-thumb').count(), 0);
+  await page.getByLabel('Scans', { exact: true }).check();
+  assert.equal(await first.locator('.page-scan').getAttribute('href'), '#/page/' + pages[0].id);
+  assert.equal(await first.locator('.page-thumb').getAttribute('loading'), 'lazy');
+  await page.waitForFunction(() => document.querySelector('.page-thumb').naturalWidth > 0);
+
+  // The actions on selected pages appear with the selection, and a change shows in the cells.
+  assert.ok(await page.locator('.selection-bar').isHidden());
+  await first.locator('.page-checkbox').check();
+  await page.locator('.page-grid .page-cell').nth(2).locator('.page-checkbox').click({ modifiers: ['Shift'] });
+  assert.match(await text('.selection-count'), /^3 pages are selected\./);
+  await page.fill('#style-name', 'pencil');
+  await page.locator('.set-style-button').click();
+  await page.locator('#filter-style option', { hasText: 'pencil' }).waitFor({ state: 'attached' });
+  await page.selectOption('#filter-style', '=pencil');
+  assert.deepEqual(await numbers(), ['1', '2', '3']);
+  assert.match(await first.getAttribute('title'), /^Page 1: new, style pencil$/);
+  await page.locator('.select-none-button').click();
+  assert.ok(await page.locator('.selection-bar').isHidden());
+
+  await page.fill('.page-jump input', '4');
+  await page.keyboard.press('Enter');
+  await page.waitForFunction((hash) => location.hash === hash, '#/page/' + pages[3].id);
   assert.deepEqual(page.problems, []);
 });
