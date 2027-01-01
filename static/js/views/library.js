@@ -1,0 +1,270 @@
+// The library: every document, how far along it is, and the actions that
+// concern more than one document.
+
+import { get, post } from '../api.js';
+import { attempt, clear, h, toast } from '../dom.js';
+
+const POLL_MS = 3000;
+const KINDS = { pdf: 'PDF', tiff: 'TIFF', images: 'Folder of images' };
+const ACCEPT = '.pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff';
+
+const count = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+
+export async function mount(container) {
+  let closed = false;
+  let timer = null;
+  let request = 0;
+  let pollFailed = false;
+  let documents = [];
+  const busy = new Set();
+  const rows = new Map();
+
+  const [settings, credential] = await Promise.all([get('/settings'), get('/credential')]);
+
+  // --- Parts of the page ---
+
+  const scanButton = button('Scan the folder again', 'scan-button', scan);
+  const scanResult = h('div', { class: 'scan-result', role: 'status' });
+  const fileInput = h('input', { type: 'file', id: 'upload-files', multiple: true, accept: ACCEPT });
+  const folderInput = h('input', { type: 'text', id: 'upload-folder', autocomplete: 'off' });
+  const uploadButton = button('Upload the files', 'upload-button', upload);
+
+  const totals = {
+    pages: h('dd', { class: 'total-pages' }),
+    new: h('dd', { class: 'total-new' }),
+    transcribed: h('dd', { class: 'total-transcribed' }),
+    corrected: h('dd', { class: 'total-corrected' }),
+  };
+  const transcribeAllButton = button('Transcribe all new pages', 'transcribe-all-button', transcribeAll);
+  const nextReviewButton = button('Go to the next page to review', 'next-review-button',
+    () => goToNext('review', 'There are no transcribed pages waiting for review.'));
+  const nextUncertainButton = button('Go to the next page with uncertain marks', 'next-uncertain-button',
+    () => goToNext('uncertain', 'There are no pages with uncertain marks.'));
+  const exportButton = button('Write all documents to Markdown files', 'export-button', exportAll);
+  const exportResult = h('p', { class: 'export-result', role: 'status', hidden: true });
+
+  const tableBody = h('tbody');
+  const emptyMessage = h('p', { class: 'empty', hidden: true },
+    'There are no documents yet. Put your scans into the folder above and scan it, or upload them here.');
+  const table = h('table', { class: 'documents-table', hidden: true },
+    h('thead', null, h('tr', null,
+      ['Document', 'Kind', 'Pages', 'New', 'Transcribed', 'Corrected', 'File', 'Actions']
+        .map((label) => h('th', { scope: 'col' }, label)))),
+    tableBody);
+
+  container.append(h('div', { class: 'library-view' },
+    h('h1', null, 'Documents'),
+    credential.configured ? null : h('p', { class: 'credential-notice' },
+      'Transcription needs a Google API key. ', h('a', { href: '#/settings' }, 'Add a key in the settings'), '.'),
+    h('section', { class: 'library-folder' },
+      h('h2', null, 'Scans'),
+      h('p', null, 'Scans are read from the folder ', h('code', { class: 'library-dir' }, settings.library_dir), '. ', scanButton),
+      h('form', { class: 'upload-form', onsubmit: (event) => { event.preventDefault(); run(uploadButton, upload); } },
+        h('p', null, h('label', { for: 'upload-files' }, 'PDF or image files to add'), ' ', fileInput),
+        h('p', null, h('label', { for: 'upload-folder' }, 'Folder to put them in (optional)'), ' ', folderInput),
+        h('p', null, uploadButton)),
+      scanResult),
+    h('section', { class: 'library-progress' },
+      h('h2', null, 'Progress'),
+      h('dl', { class: 'totals' },
+        h('div', null, h('dt', null, 'Pages'), totals.pages),
+        h('div', null, h('dt', null, 'New'), totals.new),
+        h('div', null, h('dt', null, 'Transcribed'), totals.transcribed),
+        h('div', null, h('dt', null, 'Corrected'), totals.corrected)),
+      h('div', { class: 'library-actions' },
+        transcribeAllButton, ' ', nextReviewButton, ' ', nextUncertainButton, ' ', exportButton),
+      exportResult),
+    h('section', { class: 'library-documents' },
+      h('h2', null, 'All documents'), emptyMessage, table)));
+
+  // --- Buttons ---
+
+  function button(label, className, action) {
+    const node = h('button', { type: 'button', class: className, onclick: () => run(node, action) }, label);
+    return node;
+  }
+
+  // Runs an action with its button disabled.
+  async function run(node, action) {
+    if (busy.has(node)) return;
+    busy.add(node);
+    node.disabled = true;
+    await attempt(action);
+    busy.delete(node);
+    node.disabled = false;
+    updateButtons();
+  }
+
+  function updateButtons() {
+    const pages = sum((doc) => doc.page_count);
+    const disable = (node, condition) => { node.disabled = busy.has(node) || condition; };
+    disable(transcribeAllButton, sum((doc) => doc.counts.new) === 0);
+    disable(nextReviewButton, pages === 0);
+    disable(nextUncertainButton, pages === 0);
+    disable(exportButton, pages === 0);
+    for (const row of rows.values()) {
+      disable(row.transcribe, row.doc.counts.new === 0 || row.doc.missing);
+    }
+  }
+
+  const sum = (pick) => documents.reduce((total, doc) => total + pick(doc), 0);
+
+  // --- Loading and showing the documents ---
+
+  // The queue is read before the documents, so that the counts are final
+  // when the queue turns out to be empty.
+  async function refresh() {
+    const mine = ++request;
+    clearTimeout(timer);
+    const jobs = await get('/jobs');
+    const loaded = await get('/documents');
+    if (closed || mine !== request) return;
+    documents = loaded;
+    show();
+    if (jobs.active) schedule();
+  }
+
+  function schedule() {
+    clearTimeout(timer);
+    timer = setTimeout(async () => {
+      try {
+        await refresh();
+        pollFailed = false;
+      } catch (error) {
+        if (closed) return;
+        if (!pollFailed) toast(error.message, 'error');
+        pollFailed = true;
+        schedule();
+      }
+    }, POLL_MS);
+  }
+
+  function show() {
+    totals.pages.textContent = sum((doc) => doc.page_count);
+    for (const status of ['new', 'transcribed', 'corrected']) {
+      totals[status].textContent = sum((doc) => doc.counts[status]);
+    }
+    const ids = new Set(documents.map((doc) => doc.id));
+    for (const [id, row] of rows) {
+      if (!ids.has(id)) { row.node.remove(); rows.delete(id); }
+    }
+    documents.forEach((doc, index) => {
+      let row = rows.get(doc.id);
+      if (!row) rows.set(doc.id, row = makeRow(doc));
+      row.update(doc);
+      if (tableBody.children[index] !== row.node) {
+        tableBody.insertBefore(row.node, tableBody.children[index] || null);
+      }
+    });
+    table.hidden = documents.length === 0;
+    emptyMessage.hidden = documents.length > 0;
+    updateButtons();
+  }
+
+  function makeRow(doc) {
+    const link = h('a', { href: `#/doc/${doc.id}` });
+    const cell = (name) => h('td', { class: 'document-' + name });
+    const cells = {
+      kind: cell('kind'), pages: cell('pages'), new: cell('new'),
+      transcribed: cell('transcribed'), corrected: cell('corrected'), file: cell('file'),
+    };
+    const transcribe = button('Transcribe new pages', 'transcribe-document-button', async () => {
+      reportQueued(await post('/transcribe', { document_id: doc.id, only_new: true }));
+      await refresh();
+    });
+    const node = h('tr', { class: 'document-row', dataset: { documentId: doc.id } },
+      h('th', { scope: 'row', class: 'document-name' }, link),
+      Object.values(cells),
+      h('td', { class: 'document-actions' }, transcribe, ' ',
+        h('a', { class: 'download-link', href: `/api/documents/${doc.id}/export.md` }, 'Download as Markdown')));
+    const row = {
+      node, transcribe, doc,
+      update(next) {
+        row.doc = next;
+        link.textContent = next.name;
+        link.title = next.path;
+        cells.kind.textContent = KINDS[next.kind] || next.kind;
+        cells.pages.textContent = next.page_count;
+        for (const status of ['new', 'transcribed', 'corrected']) {
+          cells[status].textContent = next.counts[status];
+        }
+        cells.file.textContent = next.missing ? 'Missing' : 'Found';
+        node.classList.toggle('missing', next.missing);
+      },
+    };
+    return row;
+  }
+
+  // --- Actions ---
+
+  async function scan() {
+    showScanResult(await post('/library/scan'));
+    await refresh();
+  }
+
+  async function upload() {
+    if (!fileInput.files.length) {
+      toast('Choose one or more files first.', 'error');
+      return;
+    }
+    const form = new FormData();
+    for (const file of fileInput.files) form.append('files', file);
+    form.append('folder', folderInput.value.trim());
+    showScanResult(await post('/upload', form));
+    fileInput.value = '';
+    await refresh();
+  }
+
+  function showScanResult(result) {
+    clear(scanResult);
+    const found = [count(result.added_documents, 'new document'), count(result.added_pages, 'new page')];
+    scanResult.append(h('p', { class: 'scan-summary' },
+      `The scan found ${found.join(' and ')}. `,
+      result.missing_documents
+        ? `The files of ${count(result.missing_documents, 'document')} are missing from the folder.`
+        : 'No documents are missing.'));
+    if (result.errors && result.errors.length) {
+      scanResult.append(
+        h('p', null, 'These files could not be read:'),
+        h('ul', { class: 'scan-errors' },
+          result.errors.map((item) => h('li', null, h('code', null, item.path), ': ' + item.error))));
+    }
+  }
+
+  async function transcribeAll() {
+    const pages = sum((doc) => doc.counts.new);
+    if (!window.confirm(`This sends ${count(pages, 'new page')} to the model. Do you want to start?`)) return;
+    reportQueued(await post('/transcribe', { all_new: true }));
+    await refresh();
+  }
+
+  function reportQueued({ queued, skipped }) {
+    toast(`${count(queued, 'page was', 'pages were')} added to the queue.`
+      + (skipped ? ` ${count(skipped, 'page was', 'pages were')} skipped because the scan is missing or the page is already in the queue.` : ''));
+  }
+
+  async function goToNext(filter, noneMessage) {
+    const { page_id: pageId } = await get('/pages/next?filter=' + filter);
+    if (closed) return;
+    if (pageId === null) toast(noneMessage);
+    else location.hash = '#/page/' + pageId;
+  }
+
+  async function exportAll() {
+    const { dir, written } = await post('/export');
+    clear(exportResult);
+    if (written.length) {
+      exportResult.append(`${count(written.length, 'file was', 'files were')} written to the folder `,
+        h('code', null, dir), '.');
+    } else {
+      exportResult.append('No files were written because no page has a transcription yet.');
+    }
+    exportResult.hidden = false;
+  }
+
+  await refresh();
+  return () => {
+    closed = true;
+    clearTimeout(timer);
+  };
+}
