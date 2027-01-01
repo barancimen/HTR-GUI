@@ -38,6 +38,25 @@ A PDF is one document. A folder of images is one document whose pages are the im
 
 Every request to the model adds a version to the page. Versions can be compared, copied and deleted on the page.
 
+## Moving around
+
+The Documents page lists every document with its progress and a link that opens it where you left off. That is the page you last had open in it, or its first page that is not corrected yet. "Add scans" holds the upload form and the button that scans the folder again.
+
+A document shows all its pages as a grid of numbered cells. A cell with only an outline is new, a shaded one is transcribed and a filled one is corrected. A small number counts the uncertain marks on the page and a star marks an example. You can filter the grid, show it with scans, and type a page number to open that page. Ticking cells brings up the actions for the selected pages.
+
+On a page, the scan and the text fill the window side by side. The line above them has a list of all documents, the page number, which you can type over, and buttons for moving on. Previous and Next run on into the neighbouring document. "Settings" above the scan opens the image settings. "More" above the text opens the actions on versions, the details of the version and the full list of keys.
+
+| Key | What it does |
+| --- | --- |
+| Alt+Page Down, Alt+Page Up | Go to the next or the previous page. |
+| Ctrl+Enter | Mark the page as corrected and go to the next page to review. |
+| Alt+Shift+Page Down | Go to the next page to review. |
+| Alt+G | Type a page number. |
+| Alt+Down, Alt+Up | Go to the next or the previous uncertain mark. |
+| Alt+Enter | Accept the uncertain mark at the cursor and go to the next one. |
+
+The address `#/doc/3/page/150` opens page 150 of document 3.
+
 ## Marks in the text
 
 | Mark | Meaning | Regular expression |
