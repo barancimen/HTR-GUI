@@ -91,4 +91,4 @@ Such a commit takes about 18 seconds longer. If the page hasn't changed, the pic
 | `htr/jobs.py` | The transcription queue. |
 | `htr/app.py` | The HTTP API. Its reference is at `/docs` while the app runs. |
 | `static/js/views/` | One module for each page of the interface. |
-| `static/css/app.css` | Layout and styles for all views, including the split page editor and dark mode. |
+| `static/css/app.css` | Light and dark themes, responsive navigation, forms, tables and the split scan and transcription workspace. |
