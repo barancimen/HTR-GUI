@@ -8,11 +8,13 @@ import { createPageTable } from './examples/page-table.js';
 
 const POLL_MS = 2500;
 const STYLES_LIST_ID = 'examples-styles';
+const LIST_STEP = 100;  // rows listed at first, and added by "Show more"
 
 // Kept while the app is open, so that looking at a page and coming back
 // does not lose them.
 const filters = { style: null, examples: 'all', sort: 'library' };
 const styleSort = { key: 'mean_cer', descending: true };
+let filtersChosen = false;
 
 export async function mount(container) {
   let pages = [];
@@ -24,6 +26,8 @@ export async function mount(container) {
   let busy = false;       // an action on the selected pages is running
   let left = false;
   let timer = null;
+  let listed = LIST_STEP; // how many of the matching pages may be listed
+  let matching = 0;
   const selected = new Set();
 
   // --- The parts of the view ---
@@ -50,11 +54,11 @@ export async function mount(container) {
   const styleFilter = h('select', {
     onchange: () => filterByStyle(styleFilter.value === 'all' ? null : styleFilter.value.slice(1)),
   });
-  const examplesFilter = h('select', { onchange: () => { filters.examples = examplesFilter.value; arrange(); } },
+  const examplesFilter = h('select', { onchange: () => { filters.examples = examplesFilter.value; arrange(true); } },
     h('option', { value: 'all' }, 'All corrected pages'),
     h('option', { value: 'only' }, 'Only examples'),
     h('option', { value: 'not' }, 'Only pages that are not examples'));
-  const sortSelect = h('select', { onchange: () => { filters.sort = sortSelect.value; arrange(); } },
+  const sortSelect = h('select', { onchange: () => { filters.sort = sortSelect.value; arrange(true); } },
     h('option', { value: 'library' }, 'Library order'),
     h('option', { value: 'error' }, 'Error rate, worst first'),
     h('option', { value: 'style' }, 'Style'));
@@ -62,6 +66,10 @@ export async function mount(container) {
   sortSelect.value = filters.sort;
 
   const shownCount = h('p', { class: 'examples-shown', role: 'status' });
+  const moreButton = h('button', { type: 'button', class: 'show-more', onclick: () => listMore(LIST_STEP) },
+    `Show ${LIST_STEP} more`);
+  const allButton = h('button', { type: 'button', class: 'show-all', onclick: () => listMore(Infinity) });
+  const more = h('p', { class: 'examples-more', hidden: true }, moreButton, ' ', allButton);
   const selectedCount = h('p', { class: 'examples-selected', role: 'status' });
   const bulkStyle = h('input', {
     type: 'text', class: 'bulk-style', list: STYLES_LIST_ID, autocomplete: 'off',
@@ -115,7 +123,8 @@ export async function mount(container) {
         h('p', null, sendButton,
           ' This transcribes the selected pages again with the examples you have now, so you can see whether they help.'
           + ' Your corrected text is not replaced.')),
-      table.element));
+      table.element,
+      more));
 
   container.append(
     h('h1', null, 'Examples'),
@@ -204,25 +213,39 @@ export async function mount(container) {
   function filterByStyle(style) {
     filters.style = style;
     showNumbers();
-    arrange();
+    arrange(true);
   }
 
   // Applies the filters and the order. This does not happen after a change
   // to a single page: the row would jump away from under the mouse.
-  function arrange() {
+  // Only the first pages are listed, because there can be thousands, and a
+  // new choice of filters starts with a short list again.
+  function arrange(fromTheTop = false) {
     orderOutdated = false;
-    table.show(choosePages(pages, filters));
+    if (fromTheTop) listed = LIST_STEP;
+    const chosen = choosePages(pages, filters);
+    matching = chosen.length;
+    table.show(chosen.slice(0, listed));
+    more.hidden = matching <= listed;
+    moreButton.hidden = matching - listed <= LIST_STEP;
+    allButton.textContent = `Show all ${matching}`;
     showSelection();
+  }
+
+  function listMore(count) {
+    listed += count;
+    arrange();
   }
 
   function showSelection() {
     const shown = new Set(table.shownIds());
-    shownCount.textContent = shown.size
-      ? `${shown.size} of ${countPages(pages.length)} shown.`
-      : 'No corrected page matches these filters.';
+    if (!matching) shownCount.textContent = 'No corrected page matches these filters.';
+    else if (shown.size < matching) {
+      shownCount.textContent = `${matching} of ${countPages(pages.length)} match, and the first ${shown.size} are listed.`;
+    } else shownCount.textContent = `${shown.size} of ${countPages(pages.length)} shown.`;
     const hidden = [...selected].filter((id) => !shown.has(id)).length;
     selectedCount.textContent = (selected.size ? `${countPages(selected.size)} selected.` : 'No pages are selected.')
-      + (hidden ? ` ${hidden} of them ${hidden === 1 ? 'is' : 'are'} not shown because of the filters.` : '');
+      + (hidden ? ` ${hidden} of them ${hidden === 1 ? 'is' : 'are'} not in the list below.` : '');
     for (const button of actions) button.disabled = busy || selected.size === 0;
   }
 
@@ -299,6 +322,13 @@ export async function mount(container) {
   }
 
   await load();
+  // With many corrected pages, the ones that are sent to the model are the
+  // ones to look at first. This is decided once, and not against a choice
+  // the user made.
+  if (!filtersChosen && pages.length > LIST_STEP && pages.some((page) => page.is_example)) {
+    filters.examples = examplesFilter.value = 'only';
+  }
+  filtersChosen = true;
   if (filters.style !== null && !pages.some((page) => page.style === filters.style)) {
     filterByStyle(null);
   } else {

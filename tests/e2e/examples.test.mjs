@@ -1,6 +1,9 @@
 import assert from 'node:assert/strict';
+import { execFile } from 'node:child_process';
+import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { openBrowser, openPage, startApp } from './helpers.mjs';
+import { promisify } from 'node:util';
+import { openBrowser, openPage, root, startApp } from './helpers.mjs';
 
 let app;
 let browser;
@@ -87,5 +90,51 @@ test('shows the numbers and the styles, worst first', async () => {
   assert.deepEqual((await styleTable()).map((cells) => cells[0]),
     ['fast notes', 'No style', 'pencil', 'typed by me']);
   assert.equal(await page.locator('.style-table th[aria-sort]').getAttribute('aria-sort'), 'ascending');
+  await close();
+});
+
+const LONG_PDF = `
+import sys, pymupdf
+pdf = pymupdf.open()
+for number in range(1, 131):
+    pdf.new_page(width=300, height=400).insert_text((30, 50), f"Page {number}")
+pdf.save(sys.argv[1])
+`;
+
+test('lists a hundred pages at a time, and the examples first when there are many', async () => {
+  await promisify(execFile)(path.join(root, '.venv/bin/python'),
+    ['-c', LONG_PDF, path.join(app.library, 'long-notebook.pdf')]);
+  const documents = await app.seed();
+  const long = documents.find((item) => item.name === 'long-notebook.pdf');
+  const { pages } = await app.api('GET', `/pages?document_id=${long.id}&limit=200`);
+  assert.equal(pages.length, 130);
+  await app.api('POST', '/pages/bulk', { page_ids: pages.map((item) => item.id), status: 'corrected' });
+
+  await open();
+  const rows = page.locator('.example-pages tbody tr');
+  const shown = () => page.locator('.examples-shown').innerText();
+  const [, show, sort] = await page.locator('.examples-filters select').all();
+  assert.equal(await show.inputValue(), 'only');
+  assert.equal(await shown(), '2 of 135 pages shown.');
+  assert.equal(await rows.count(), 2);
+  assert.ok(await page.locator('.examples-more').isHidden());
+
+  await show.selectOption('all');
+  assert.equal(await shown(), '135 of 135 pages match, and the first 100 are listed.');
+  assert.equal(await rows.count(), 100);
+  assert.ok(await page.locator('.show-more').isHidden(), 'fewer than a hundred are left');
+  await button('Select all shown').click();
+  assert.equal(await page.locator('.examples-selected').innerText(), '100 pages selected.');
+
+  await button('Show all 135').click();
+  assert.equal(await shown(), '135 of 135 pages shown.');
+  assert.equal(await rows.count(), 135);
+  assert.ok(await page.locator('.examples-more').isHidden());
+
+  // Another order starts with a short list again, and the selection stays.
+  await sort.selectOption('error');
+  assert.equal(await rows.count(), 100);
+  assert.match(await page.locator('.examples-selected').innerText(),
+    /^100 pages selected\.( \d+ of them are not in the list below\.)?$/);
   await close();
 });

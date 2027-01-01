@@ -111,6 +111,7 @@ dd { margin: 0; }
 .document-progress { width: 16%; }
 .document-missing { color: var(--danger); font-weight: normal; }
 .examples-actions { border-top: 1px solid var(--line); padding-top: 14px; }
+.examples-more { margin-top: 12px; }
 .document-counts, .selection-count, .examples-summary, .examples-selected { font-variant-numeric: tabular-nums; font-style: italic; }
 
 /* Ruled tables */
