@@ -4,7 +4,7 @@
 import { get, imageUrl, patch } from '../../api.js';
 import { h } from '../../dom.js';
 import { createImageSettings } from './image-settings.js';
-import { recall, remember } from './storage.js';
+import { recall, remember } from '../../storage.js';
 
 const ZOOM_STEP = 1.25;
 const MIN_ZOOM = 0.25;

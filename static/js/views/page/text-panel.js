@@ -15,8 +15,11 @@ import { createWatcher } from './transcribe.js';
 const TYPING_PAUSE = 1500;
 
 const SHORTCUTS = [
-  ['Alt+Page Down', 'Go to the next page of the document'],
-  ['Alt+Page Up', 'Go to the previous page of the document'],
+  ['Ctrl+Enter', 'Mark the page as corrected and go to the next page to review'],
+  ['Alt+Page Down', 'Go to the next page'],
+  ['Alt+Page Up', 'Go to the previous page'],
+  ['Alt+Shift+Page Down', 'Go to the next page to review'],
+  ['Alt+G', 'Type a page number'],
   ['Ctrl+S', 'Save now'],
   ['Ctrl+F', 'Search in the text'],
   ['Alt+Down', 'Go to the next uncertain mark'],
@@ -438,6 +441,21 @@ export function createTextPanel(ctx) {
     },
 
     saveOnExit: () => saver?.saveOnExit(),
+
+    // Saves the text and marks the page as corrected. Says why and returns
+    // false when the page cannot be marked.
+    async markCorrected() {
+      if (!version?.is_current) {
+        toast(version ? 'Make this the current version first. Only the current version can be marked '
+          + 'as corrected.' : 'This page has no transcription yet, so it cannot be marked as corrected.');
+        return false;
+      }
+      await flush();
+      if (ctx.detail.status !== 'corrected') {
+        ctx.setDetail(await patch(`/pages/${ctx.id}`, { status: 'corrected' }));
+      }
+      return true;
+    },
 
     // Stops everything and saves what is not saved yet.
     async leave() {

@@ -5,7 +5,8 @@
 //   export async function mount(container, { params, query }) { ... }
 //
 // params holds the numbered parts of the address (for #/page/12 it is
-// { id: 12 }) and query is a URLSearchParams. mount may return a function,
+// { id: 12 }, for #/doc/3/page/150 it is { id: 3, number: 150 }) and query
+// is a URLSearchParams. mount may return a function,
 // which is awaited before the next view is shown. Use it to save pending
 // work and stop timers.
 
@@ -15,6 +16,7 @@ import { clear, h, toast } from './dom.js';
 const routes = [
   { pattern: /^\/$/, name: 'documents', module: './views/library.js' },
   { pattern: /^\/doc\/(\d+)$/, name: 'documents', module: './views/document.js' },
+  { pattern: /^\/doc\/(\d+)\/page\/(\d+)$/, name: 'documents', module: './views/goto.js' },
   { pattern: /^\/page\/(\d+)$/, name: 'documents', module: './views/page.js' },
   { pattern: /^\/examples$/, name: 'examples', module: './views/examples.js' },
   { pattern: /^\/search$/, name: 'search', module: './views/search.js' },
@@ -51,8 +53,10 @@ async function navigate() {
 
   const container = h('div', { class: 'view' });
   main.appendChild(container);
-  const match = path.match(route.pattern);
-  const params = match[1] !== undefined ? { id: Number(match[1]) } : {};
+  const [, id, number] = path.match(route.pattern);
+  const params = {};
+  if (id !== undefined) params.id = Number(id);
+  if (number !== undefined) params.number = Number(number);
   try {
     const view = await import(route.module);
     const result = await view.mount(container, { params, query: new URLSearchParams(search) });

@@ -5,7 +5,7 @@
 // back when the version is opened again.
 
 import { put } from '../../api.js';
-import { recall, remember } from './storage.js';
+import { recall, remember } from '../../storage.js';
 
 const DELAY = 1000;
 const draftKey = (versionId) => `htr.draft.${versionId}`;

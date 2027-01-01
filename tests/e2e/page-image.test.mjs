@@ -143,30 +143,65 @@ test('previews, undoes and saves image settings', async () => {
   assert.deepEqual(stored.document, { gamma: 1.3 });
 });
 
-test('moves between pages with links, buttons and keys', async () => {
+test('moves between pages and documents with links, buttons, keys and typed numbers', async () => {
   const at = (id) => page.waitForFunction((hash) => (
     location.hash === hash && document.querySelector('.cm-focused')), `#/page/${id}`);
+  const position = async () => await page.inputValue('.page-number') + await page.textContent('.page-count');
+  const status = async (id) => (await app.api('GET', `/pages/${id}`)).status;
   await open(pages[0].id);
-  assert.equal(await page.textContent('.page-position'), 'Page 1 of 5');
+  assert.equal(await position(), '1 of 5');
   assert.equal(await page.getAttribute('.document-link', 'href'), `#/doc/${documentId}`);
   assert.equal(await page.locator('.previous-page').count(), 0);
   await page.keyboard.press('Alt+PageUp');
   await done('first page');
   await page.keyboard.press('Alt+PageDown');
   await at(pages[1].id);
-  await page.locator('.page-position', { hasText: 'Page 2 of 5' }).waitFor();
+  assert.equal(await position(), '2 of 5');
   await page.keyboard.press('Alt+PageUp');
-  await page.locator('.page-position', { hasText: 'Page 1 of 5' }).waitFor();
+  await at(pages[0].id);
   await page.click('.next-page');
-  await page.locator('.page-position', { hasText: 'Page 2 of 5' }).waitFor();
+  await at(pages[1].id);
+
+  // A typed number opens that page, and a number that is too large the last page.
+  await page.keyboard.press('Alt+g');
+  await page.keyboard.type('4');
+  await page.keyboard.press('Enter');
+  await at(pages[3].id);
+  assert.equal(await position(), '4 of 5');
+  await page.fill('.page-number', '99');
+  await page.keyboard.press('Enter');
+  await at(pages[4].id);
+
+  // After the last page comes the first page of the next document. The list
+  // of documents goes back to the page that was open last.
+  const documents = await app.api('GET', '/documents');
+  const other = documents[documents.findIndex(({ id }) => id === documentId) + 1];
+  const { pages: otherPages } = await app.api('GET', `/documents/${other.id}`);
+  await page.click('.next-page');
+  await at(otherPages[0].id);
+  assert.equal(await page.inputValue('.document-select'), String(other.id));
+  await page.click('.previous-page');
+  await at(pages[4].id);
+  await page.selectOption('.document-select', String(other.id));
+  await at(otherPages[0].id);
+  await page.selectOption('.document-select', String(documentId));
+  await at(pages[4].id);
 
   await app.api('PATCH', `/pages/${pages[2].id}`, { status: 'corrected' });
-  await page.click('.next-review');
+  await open(pages[1].id);
+  await page.keyboard.type('Checked. ');
+  await page.keyboard.press('Control+Enter');
   await at(pages[3].id);
-  await page.locator('.page-position', { hasText: 'Page 4 of 5' }).waitFor();
+  assert.equal(await status(pages[1].id), 'corrected');
+  const { current_version_id: version } = await app.api('GET', `/pages/${pages[1].id}`);
+  assert.match((await app.api('GET', `/versions/${version}`)).text, /^Checked\. # /);
   await page.click('.next-uncertain');
   await at(pages[4].id);
-  await page.locator('.page-position', { hasText: 'Page 5 of 5' }).waitFor();
+  await page.keyboard.press('Alt+Shift+PageDown');
+  await at(otherPages[0].id);
+  await page.click('.corrected-next');
+  await at(otherPages[1].id);
+  assert.equal(await status(otherPages[0].id), 'corrected');
 
   const all = (await app.api('GET', '/pages')).pages.map(({ id }) => id);
   await app.api('POST', '/pages/bulk', { page_ids: all, status: 'corrected' });

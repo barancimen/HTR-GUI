@@ -132,8 +132,11 @@ body:has(.page-view) #app-main { flex: 1; min-height: 0; padding-block: 0 12px; 
 .view:has(> .page-view) { height: 100%; }
 .page-view { display: flex; flex-direction: column; height: 100%; font-size: .93rem; }
 .page-view :is(button,input,select) { font-size: .88rem; padding: .33em .52em; }
-.document-link { margin-right: auto; font-size: 1rem; font-weight: bold; }
 .page-header { gap: 12px; }
+.document-select { max-width: min(24rem, 100%); font-weight: bold; }
+.page-position { display: flex; align-items: center; gap: 6px; margin: 0; }
+.page-number { width: 4.2em; text-align: right; }
+.page-jumps { display: flex; flex-wrap: wrap; gap: 8px; margin-left: auto; }
 .page-position, .zoom-level, .uncertain-count { font-variant-numeric: tabular-nums; font-weight: bold; }
 .uncertain-count:has(+ button:enabled) { color: var(--danger); }
 .save-state { margin-left: auto; font-style: italic; }
