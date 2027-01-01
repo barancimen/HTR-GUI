@@ -210,7 +210,7 @@ button:is([aria-pressed=true],[aria-expanded=true]) { background: var(--wash); b
 .version-select { flex: 1; min-width: 6rem; font-weight: 400; }
 .save-state { font-style: italic; }
 .style { display: flex; align-items: center; gap: 5px; }
-.style input { width: 8rem; }
+.style input { width: 6.5rem; }
 .corrected-hint, .job-state { margin: 0; }
 .job-state { padding-block: 3px; }
 .image-scroll, .editor-host, .diff-host { flex: 1; min-height: 8rem; overflow: auto; }
