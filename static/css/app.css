@@ -20,3 +20,7 @@
 
 .message-error { color: #b00000; }
 [hidden] { display: none !important; }
+
+/* Document view: thumbnails have a fixed size so that the list does not
+   move while they load. This keeps the shape of the page inside it. */
+.page-thumb { object-fit: contain; }
