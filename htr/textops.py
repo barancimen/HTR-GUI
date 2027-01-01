@@ -1,6 +1,7 @@
 """Text conventions: illustration labels, uncertain marks, diff, error rate."""
 
 import difflib
+import hashlib
 import re
 
 from rapidfuzz.distance import Levenshtein
@@ -91,8 +92,30 @@ def _normalize_for_cer(text: str) -> str:
     return _strip_line_ends(re.sub(r"[ \t]+", " ", text)).strip("\n")
 
 
+# The examples view asks for the error rate of every corrected page each time
+# it loads, and few texts change in between. An answer is kept under a short
+# digest of the two texts, so the texts themselves are not held in memory.
+_CER_ANSWERS: dict[bytes, float] = {}
+_CER_ANSWERS_LIMIT = 100_000
+
+
 def cer(hypothesis: str, reference: str) -> float:
     """Character error rate. Can be above 1.0."""
+    digest = hashlib.blake2b(digest_size=16)
+    for text in (hypothesis, reference):
+        data = text.encode("utf-8", "surrogatepass")
+        digest.update(b"%d:" % len(data))
+        digest.update(data)
+    key = digest.digest()
+    answer = _CER_ANSWERS.get(key)
+    if answer is None:
+        if len(_CER_ANSWERS) >= _CER_ANSWERS_LIMIT:
+            _CER_ANSWERS.clear()
+        answer = _CER_ANSWERS[key] = _cer(hypothesis, reference)
+    return answer
+
+
+def _cer(hypothesis: str, reference: str) -> float:
     hypothesis = _normalize_for_cer(hypothesis)
     reference = _normalize_for_cer(reference)
     if not reference:

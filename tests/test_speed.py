@@ -54,3 +54,16 @@ def test_answers_in_reasonable_time(large_library, path):
     print(f"{seconds * 1000:7.0f} ms  {path}")
     assert response.status_code == 200
     assert seconds < 5
+
+
+def test_examples_are_quicker_the_second_time(large_library, monkeypatch):
+    """The error rates are only worked out for texts that were not seen before."""
+    from htr import textops
+    monkeypatch.setattr(textops, "_CER_ANSWERS", {})
+    seconds = []
+    for _ in range(2):
+        started = time.perf_counter()
+        assert large_library.get("/api/examples/overview").status_code == 200
+        seconds.append(time.perf_counter() - started)
+    print(f"{seconds[0] * 1000:7.0f} ms, then {seconds[1] * 1000:.0f} ms")
+    assert seconds[1] < seconds[0] / 2

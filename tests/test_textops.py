@@ -102,6 +102,21 @@ def test_cer(hyp, ref, expected):
     assert textops.cer(hyp, ref) == expected
 
 
+def test_cer_remembers_its_answers(monkeypatch):
+    calls = []
+    monkeypatch.setattr(textops, "_CER_ANSWERS", {})
+    monkeypatch.setattr(textops, "_cer", lambda *texts: calls.append(texts) or 0.5)
+    assert [textops.cer("ab", "c"), textops.cer("ab", "c")] == [0.5, 0.5]
+    assert calls == [("ab", "c")]
+    # The same letters divided in another way are another question.
+    textops.cer("a", "bc")
+    textops.cer("c", "ab")
+    assert len(calls) == 3
+    monkeypatch.setattr(textops, "_CER_ANSWERS_LIMIT", 3)
+    textops.cer("x", "y")
+    assert len(textops._CER_ANSWERS) == 1
+
+
 @pytest.mark.parametrize("a, b", [
     ("", ""), ("", "new text"), ("old", ""), ("same text", "same text"),
     ("the cat sat.\n\n- a", "the dog sat!\n- a b"),
