@@ -127,8 +127,16 @@ export async function mount(container) {
   async function refresh() {
     const mine = ++request;
     clearTimeout(timer);
-    const jobs = await get('/jobs');
-    const loaded = await get('/documents');
+    let jobs;
+    let loaded;
+    try {
+      jobs = await get('/jobs');
+      loaded = await get('/documents');
+    } catch (error) {
+      // Nothing follows a view that could not be opened.
+      if (shown && !closed && mine === request) schedule();
+      throw error;
+    }
     if (closed || mine !== request) return;
     documents = loaded;
     show();
@@ -145,7 +153,6 @@ export async function mount(container) {
         if (closed) return;
         if (!pollFailed) toast(error.message, 'error');
         pollFailed = true;
-        schedule();
       }
     }, POLL_MS);
   }

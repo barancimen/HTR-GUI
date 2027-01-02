@@ -72,6 +72,7 @@ test('the link to continue with keeps the keyboard focus while the queue is foll
   await page.route('**/api/jobs', (route) => route.fulfill({ json: { ...batches, active: true } }));
   const polled = () => page.waitForResponse('**/api/documents');
   await page.reload();
+  await page.locator('.continue-place a').waitFor();
   await page.locator('.continue-place a').focus();
   await polled();
   await polled();
@@ -133,4 +134,20 @@ test('pages in the queue and in batches are shown, and only pages that can be se
   page.off('dialog', answerNo);
   await page.unroute('**/api/documents');
   assert.deepEqual(page.problems, []);
+});
+
+test('the list is still followed after a reload failed', async () => {
+  const jobs = await app.api('GET', '/jobs');
+  await page.route('**/api/jobs', (route) => route.fulfill({ json: { ...jobs, active: true } }));
+  await page.reload();
+  await page.locator('.document-row').first().waitFor();
+  await page.route('**/api/documents', (route) => route.abort());
+  const failed = page.waitForEvent('requestfailed', (request) => request.url().endsWith('/api/documents'));
+  await page.evaluate(() => { document.querySelector('.library-folder').open = true; });
+  await page.locator('.scan-button').click();
+  await failed;
+  await page.unroute('**/api/documents');
+  await page.waitForResponse('**/api/documents');
+  await page.unroute('**/api/jobs');
+  page.problems.length = 0; // the browser notes every failed request
 });
