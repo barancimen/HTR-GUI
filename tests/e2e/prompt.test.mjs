@@ -37,3 +37,27 @@ test('editing and saving adds to the history', async () => {
   assert.match(await page.textContent('.prompt-history tbody tr:first-child'), /in use.*My second prompt/);
   assert.deepEqual(page.problems, []);
 });
+
+test('coming back during a save shows what was saved', async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await page.route('**/api/prompt', async (route) => {
+    if (route.request().method() === 'PUT') await held;
+    await route.continue();
+  });
+  const request = page.waitForRequest((candidate) => candidate.method() === 'PUT');
+  await page.fill('#prompt-text', 'My third prompt.');
+  await button('Save').click();
+  await request;
+  await page.evaluate(() => { location.hash = '#/search'; });
+  await page.waitForTimeout(200);
+  await page.evaluate(() => { location.hash = '#/prompt'; });
+  await page.waitForTimeout(500);
+  release();
+  await page.waitForFunction(() => document.querySelectorAll('.prompt-history tbody tr').length === 3);
+  assert.equal(await text(), 'My third prompt.');
+  assert.equal(await state(), 'All changes are saved.');
+  assert.ok(await page.locator('.prompt-restored').isHidden());
+  await page.unroute('**/api/prompt');
+  assert.deepEqual(page.problems, []);
+});

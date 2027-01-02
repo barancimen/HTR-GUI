@@ -31,7 +31,13 @@ const main = document.getElementById('app-main');
 keepSelectWidths(main);
 setUpThemeButton(document.getElementById('theme-button'));
 let unmount = null;
+let leaving = Promise.resolve(); // settles when every view that was left has saved its work
 let navigation = 0;
+
+function leave(view) {
+  leaving = leaving.then(view).catch((error) => toast(error.message, 'error'));
+  return leaving;
+}
 
 async function navigate() {
   const current = ++navigation;
@@ -40,10 +46,13 @@ async function navigate() {
   const route = routes.find((candidate) => candidate.pattern.test(path));
 
   if (unmount) {
-    const leave = unmount;
+    const view = unmount;
     unmount = null;
-    try { await leave(); } catch (error) { toast(error.message, 'error'); }
+    leave(view);
   }
+  // The address may have changed again meanwhile. Every call waits here, so
+  // that no view reads what an earlier one is still saving.
+  await leaving;
   if (current !== navigation) return;
 
   clear(main);
@@ -65,7 +74,7 @@ async function navigate() {
     const view = await import(route.module);
     const result = await view.mount(container, { params, query: new URLSearchParams(search) });
     if (current === navigation) unmount = typeof result === 'function' ? result : null;
-    else if (typeof result === 'function') await result();
+    else if (typeof result === 'function') await leave(result);
   } catch (error) {
     console.error(error);
     container.appendChild(h('p', { class: 'error' }, 'This view could not be shown: ' + error.message));
