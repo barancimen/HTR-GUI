@@ -9,20 +9,20 @@ from rapidfuzz.distance import Levenshtein
 
 from . import defaults, patterns
 
+# editor-src/labels.js holds the same patterns for the editor.
 _START = rf"\[[ \t]*{defaults.ILLUSTRATION_WORD}[ \t]*:"
+# What a label may contain: pairs of square brackets, but no "]" on its own
+# and no start of another label.
+_INSIDE = rf"(?:(?!{_START})(?:\[[^\[\]\n]*\]|[^\]\n]))"
+_DESCRIPTION = rf"(?:(?!{_START})(?:\[[^\[\]|\n]*\]|[^\]|\n]))*"
+_PAGE = r"\|[ \t]*p\.[ \t]*\d+[ \t]*\]"
 
-# The description ends at the first "|" or "]". A pair of square brackets
-# inside it is allowed.
-#
-# The labelled form is tried first and is allowed to contain "]" in the file
-# name ("scan [1].pdf"). It must not run on into the next label on the line.
-_ILLUSTRATION = re.compile(
-    _START
-    + r"(?P<desc>(?:\[[^\[\]|\n]*\]|[^\]|\n])*)"
-    + rf"(?:\|(?:(?!{_START})[^\n])*?\|[ \t]*p\.[ \t]*\d+[ \t]*\]"
-    + r"|(?P<rest>\|[^\]\n]*)?\])",
-    re.IGNORECASE | re.ASCII,
-)
+# The form with a file name is tried first. The text before the page number is
+# only taken for a file name when it ends like one, as in "scan [1].pdf".
+_ANY_LABEL = (rf"(?P<desc>{_DESCRIPTION})"
+              rf"(?:\|{_INSIDE}*?\.\w+[ \t]*{_PAGE}|\|(?P<rest>{_INSIDE}*)\]|\])")
+_LABEL_FLAGS = re.IGNORECASE | re.ASCII
+_ILLUSTRATION = re.compile(_START + _ANY_LABEL, _LABEL_FLAGS)
 
 _FENCED = re.compile(r"\s*```(?:markdown|md)?\n(.*\n)?[ \t]*```\s*", re.DOTALL | re.IGNORECASE)
 _FENCE_LINE = re.compile(r"^[ \t]*```", re.MULTILINE)
@@ -50,21 +50,21 @@ def clean_model_output(text: str) -> str:
 
 
 def _description(match: re.Match) -> str:
-    parts = [match["desc"].strip()]
-    # "[Illustration: a | b]" is not a complete label, so "b" is part of the
-    # description. "|" separates the fields and cannot stay in it.
-    if match["rest"]:
-        parts += [part.strip() for part in match["rest"].split("|")]
-    return " / ".join(part for part in parts if part) or "unknown"
+    """The description without "|", which separates the fields of a label."""
+    text = match.groupdict().get("own") or f"{match['desc'] or ''}|{match['rest'] or ''}"
+    return " / ".join(part.strip() for part in text.split("|") if part.strip()) or "unknown"
 
 
 def label_illustrations(text: str, source_file: str, page_number: int) -> str:
     """Write the file and page number into every illustration label."""
-    return _ILLUSTRATION.sub(
+    # A label that already ends with this file is recognised by exactly that
+    # ending, so everything before it is the description.
+    own = rf"(?P<own>{_INSIDE}*?) \| {re.escape(source_file)} {_PAGE}"
+    return re.sub(
+        f"{_START}(?:{own}|{_ANY_LABEL})",
         lambda m: f"[{defaults.ILLUSTRATION_WORD}: {_description(m)}"
                   f" | {source_file} | p. {page_number}]",
-        text,
-    )
+        text, flags=_LABEL_FLAGS)
 
 
 def unlabel_illustrations(text: str) -> str:

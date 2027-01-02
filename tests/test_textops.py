@@ -1,3 +1,5 @@
+import time
+
 import pytest
 
 from htr import defaults, patterns, textops
@@ -36,6 +38,8 @@ def test_clean_model_output(raw, expected):
     ("[Illustration:]", "unknown"),
     ("[Illustration:  | old.pdf | p. 3]", "unknown"),
     ("[Illustration: a cat | a dog]", "a cat / a dog"),
+    ("[Illustration: a cat | a dog [b] | c]", "a cat / a dog [b] / c"),
+    ("[Illustration: a cat | a dog | p. 1]", "a cat / a dog / p. 1"),
 ])
 def test_label_forms(raw, desc):
     labelled = textops.label_illustrations(raw, SRC, 12)
@@ -55,6 +59,29 @@ def test_label_several_on_one_line(source):
                         f"[note] [Illustration: é{end}\n\n")
     assert textops.label_illustrations(labelled, source, 7) == labelled
     assert textops.unlabel_illustrations(labelled) == text
+
+
+@pytest.mark.parametrize("source", ["loose-pages/page01.jpg", "a | b.pdf", "x].pdf", "no ending"])
+def test_no_part_of_a_description_is_lost(source):
+    label = lambda text: textops.label_illustrations(text, source, 1)
+    end = f" | {source} | p. 1]"
+    assert label(f"[Illustration: a cat | a dog{end} x") == f"[Illustration: a cat / a dog{end} x"
+    assert label(f"[Illustration: | {source} | p. 9]") == f"[Illustration: unknown{end}"
+    assert label(f"[Illustration: a{end} [Illustration: b | c{end}") == (
+        f"[Illustration: a{end} [Illustration: b / c{end}")
+    assert label("[Illustration: a | b] see the table | p. 5]") == (
+        f"[Illustration: a / b{end} see the table | p. 5]")
+
+
+@pytest.mark.parametrize("part", [
+    "[Illustration: a ", "[Illustration: a | ", "[", "| x", "| x.y | p. ", "[b] ", "[Illustration: a | b.pdf ",
+    "[" + " " * 50])
+def test_labels_are_found_quickly_in_hostile_text(part):
+    started = time.perf_counter()
+    for text in (part * 4000, "[Illustration: a " + part * 4000):
+        textops.label_illustrations(text, "a.pdf", 1)
+        textops.unlabel_illustrations(text)
+    assert time.perf_counter() - started < 2
 
 
 def test_mixed_forms_on_one_line():
