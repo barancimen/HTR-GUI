@@ -41,7 +41,15 @@ export function createEditor({ parent, doc = '', uncertainRegex = '', onChange, 
     return true;
   }
 
+  // Accepting is always followed by going to the next mark. This is true in
+  // between when the accepted mark has to stay selected.
+  let stay = false;
+
   function nextUncertain() {
+    if (stay) {
+      stay = false;
+      return true;
+    }
     const all = matches();
     const { to } = view.state.selection.main;
     return select(all.find((match) => match.from >= to) ?? all[0]);
@@ -65,6 +73,15 @@ export function createEditor({ parent, doc = '', uncertainRegex = '', onChange, 
     }
     const text = best && unwrapMatch(best);
     if (text == null) return false;
+    if (text === '') {
+      // Only the mark says that a word is missing here, so it stays and is
+      // selected for the word to be typed. Once it is selected, there is
+      // nothing left to do.
+      if (from === best.from && to === best.to) return false;
+      stay = true;
+      queueMicrotask(() => { stay = false; });
+      return select(best);
+    }
     view.dispatch({
       changes: { from: best.from, to: best.to, insert: text },
       selection: EditorSelection.cursor(best.from + text.length),

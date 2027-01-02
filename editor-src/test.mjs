@@ -158,9 +158,6 @@ const tests = {
     await type('!');
     assert.equal(await value(), 'x abc! y {??} z');
     assert.equal(await call('acceptUncertain'), false);
-    await call('nextUncertain');
-    assert.equal(await call('acceptUncertain'), true);
-    assert.equal(await value(), 'x abc! y  z');
 
     await load('{?a?}{?b?} {?c?}');
     await press('Alt+ArrowDown');
@@ -170,6 +167,35 @@ const tests = {
     assert.equal(await selected(), '{?c?}');
     await press('Control+z');
     assert.equal(await value(), '{?a?}{?b?} {?c?}');
+  },
+
+  async 'keeps the mark of a missing word'() {
+    const accept = {
+      // What the "Accept" button of the page view does.
+      button: () => page.evaluate(() => { window.editor.acceptUncertain(); window.editor.nextUncertain(); }),
+      keys: () => press('Alt+Enter'),
+    };
+    for (const [name, run] of Object.entries(accept)) {
+      await load('a {??} b {?c?} {??} d', 'a {?');
+      await run();
+      assert.equal(await selected(), '{??}', name);
+      await run();
+      assert.equal(await selected(), '{?c?}', name);
+      await run();
+      assert.equal(await value(), 'a {??} b c {??} d', name);
+      assert.equal(await selected(), '{??}', name);
+      await type('word');
+      assert.equal(await value(), 'a {??} b c word d', name);
+      await run();
+      assert.equal(await selected(), '{??}', name);
+      await type('x');
+      assert.equal(await value(), 'a x b c word d', name);
+    }
+    // Going to the next mark later on is not held back.
+    await load('a {??} b {?c?}', 'a {?');
+    assert.equal(await call('acceptUncertain'), true);
+    assert.equal(await call('nextUncertain'), true);
+    assert.equal(await selected(), '{?c?}');
   },
 
   async 'reports changes by the user only'() {
