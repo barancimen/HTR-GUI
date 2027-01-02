@@ -7,7 +7,8 @@ import threading
 import time
 
 import pytest
-from google.genai import errors
+from google import genai
+from google.genai import errors, types
 
 from htr import batch, config, db, gemini, jobs, library, services
 
@@ -222,6 +223,88 @@ def test_errors_and_gaps_in_the_answers(pages, remote):
     assert db.one_row("SELECT text FROM versions")["text"].strip() == "Hello"
     assert "bad image" in second["error"]
     assert "did not include this page" in third["error"]
+
+
+def test_odd_characters_and_lines_in_the_answers(pages, remote):
+    ids = jobs.enqueue(pages[:3], batch=True)
+    batch._work()
+    lines = [json.dumps({"key": str(job_id), "response": {
+        "candidates": [{"content": {"parts": [{"text": text}]}, "finishReason": "STOP"}]}}, ensure_ascii=False)
+        for job_id, text in zip(ids, ("one\u2028two", "three\u2029four", "five\u0085six"))]
+    remote.content = "\n".join([lines[0], "{broken", '{"key": "x"}', "7", lines[1], lines[2]]).encode() + b"\n\xff\n"
+    batch._work()
+    assert statuses() == ["done"] * 3
+
+
+def test_answers_survive_a_full_disk(pages, remote, monkeypatch):
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+
+    def full(*args):
+        raise sqlite3.OperationalError("database or disk is full")
+    with monkeypatch.context() as patch:
+        patch.setattr(jobs, "_finish", full)
+        batch._work()
+        assert statuses() == ["running"]
+    batch._work()
+    assert statuses() == ["done"]
+
+
+@pytest.mark.parametrize("error, gives_up", [
+    (api_error(503), False), (TimeoutError(), False), (ConnectionError(), False),
+    (api_error(401), False), (api_error(403, "suspended"), False), (api_error(429), False),
+    (gemini.GeminiError("no key", account=True), False), (ValueError("odd"), False),
+    (api_error(404), True), (api_error(403, "No access to the File x or it may not exist."), True)], ids=repr)
+def test_only_lasting_refusals_end_a_batch(pages, remote, monkeypatch, error, gives_up):
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+    with db.tx() as conn:
+        conn.execute("UPDATE batches SET sent_at = '2020-01-01T00:00:00Z'")
+
+    def state(name):
+        raise error
+    monkeypatch.setattr(remote, "state", state)
+    batch._work()
+    assert (statuses(), batch_rows()[0]["status"]) == (["running"], "waiting")
+    assert batch_rows()[0]["error"]
+    for batch_id in batch._refused_since:
+        batch._refused_since[batch_id] -= batch.GIVE_UP_HOURS * 3600
+    batch._work()
+    assert statuses() == ["error" if gives_up else "running"]
+
+
+def test_batch_that_google_lost_can_be_cancelled(pages, remote, monkeypatch):
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+
+    def gone(name):
+        raise api_error(404)
+    monkeypatch.setattr(remote, "state", gone)
+    monkeypatch.setattr(remote, "cancel", gone)
+    batch._work()
+    batch.cancel(batch_rows()[0]["id"])
+    assert (batch_rows()[0]["status"], statuses()) == ("cancelled", ["cancelled"])
+
+
+@pytest.mark.parametrize("error, model, text", [
+    (api_error(404), None, "does not have this batch"), (api_error(404), "gemini-x", '"gemini-x"'),
+    (TimeoutError(), None, "did not answer in time"), (api_error(429), None, "limit of your Google account"),
+    (OSError(28, "No space left on device"), None, "on this computer: No space left"),
+    (api_error(400, "API key not valid."), None, "did not accept the API key"),
+    (api_error(400, "odd file"), "gemini-x", "refused the request for the batch (error 400)")], ids=repr)
+def test_messages_fit_a_batch(error, model, text):
+    message = str(batch._explain(error, model))
+    assert text in message and "setting" not in message.replace("settings page", "")
+
+
+def test_reason_for_a_failed_batch(monkeypatch):
+    answer = {"name": "batches/1", "metadata": {"state": "BATCH_STATE_FAILED"}, "done": True,
+              "error": {"code": 3, "message": "THE REASON"}}
+    client = genai.Client(api_key="made-up")
+    monkeypatch.setattr(client._api_client, "request",
+                        lambda *args: types.HttpResponse(headers={}, body=json.dumps(answer)))
+    monkeypatch.setattr(gemini, "_get_client", lambda: client)
+    assert batch.Google().state("batches/1") == ("FAILED", None, "THE REASON")
 
 
 def test_failed_check_is_repeated(pages, remote, monkeypatch):

@@ -20,14 +20,15 @@ import base64
 import json
 import logging
 import secrets
+import sqlite3
 import threading
 import time
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timezone
 from pathlib import Path
 
 from google.genai import errors, types
 
-from . import config, db, gemini, jobs
+from . import config, db, defaults, gemini, jobs
 from .errors import UserError, not_found
 
 log = logging.getLogger(__name__)
@@ -37,7 +38,7 @@ MAX_BYTES = 1_000_000_000  # Google accepts files of up to 2 GB
 POLL_SECONDS = 60
 HOLD_SECONDS = 600         # before trying again after Google's limit was reached
 LOOKUP_SECONDS = 600       # a batch not listed at Google after this was never started
-GIVE_UP_HOURS = 72         # Google drops a batch after 48 hours
+GIVE_UP_HOURS = 6          # of answers such as "not found" for a batch that was started
 CALL_TIMEOUT_MS = 60_000    # for short requests
 CREATE_TIMEOUT_MS = 120_000
 FILE_TIMEOUT_MS = 300_000   # for each part of an upload or a download
@@ -47,6 +48,7 @@ OPEN = ("preparing", "sending", "waiting", "cancelling")
 _UNCLEAR_CODES = {408, 500, 502, 503, 504}
 
 _hold = {"until": 0.0, "note": None}
+_refused_since: dict[int, float] = {}  # batches that Google does not have, by id
 _stopping = threading.Event()
 _wake = threading.Event()
 _thread: threading.Thread | None = None
@@ -82,11 +84,24 @@ class Google:
 
     def state(self, name: str) -> tuple[str, str | None, str | None]:
         """Returns the state, the name of the file with the answers and the error."""
-        batch = gemini._get_client().batches.get(
+        client = gemini._get_client()
+        batch = client.batches.get(
             name=name, config=types.GetBatchJobConfig(http_options=self._options()))
-        return (gemini._name(batch.state).removeprefix("JOB_STATE_"),
-                batch.dest.file_name if batch.dest else None,
-                batch.error.message if batch.error else None)
+        state = gemini._name(batch.state).removeprefix("JOB_STATE_")
+        error = batch.error.message if batch.error else None
+        if state == "FAILED" and not error:
+            error = self._reason(client, name)
+        return state, batch.dest.file_name if batch.dest else None, error
+
+    def _reason(self, client, name: str) -> str | None:
+        """Why a batch failed. The SDK leaves this out of its answer when an API
+        key is used, so the answer is read without its help."""
+        try:
+            answer = client._api_client.request("get", name, {}, self._options())
+            return json.loads(answer.body)["error"]["message"]
+        except Exception as error:
+            log.info("The reason for a failed batch could not be read: %s", type(error).__name__)
+            return None
 
     def download(self, file_name: str) -> bytes:
         return gemini._get_client().files.download(file=file_name, config=types.DownloadFileConfig(
@@ -173,6 +188,35 @@ class FakeGoogle:
 
 def _google():
     return FakeGoogle() if config.fake_model() else Google()
+
+
+def _explain(exc: Exception, model: str | None = None) -> gemini.GeminiError:
+    """The message for an error from one of these calls. The ones in gemini.py
+    are about single pages. The model is given when a batch is being sent."""
+    if isinstance(exc, gemini._TIMEOUT_ERRORS) and not isinstance(exc, gemini._NO_CONNECTION_ERRORS):
+        return gemini.GeminiError("Google did not answer in time.", retryable=True)
+    if isinstance(exc, OSError) and not isinstance(exc, gemini._CONNECTION_ERRORS):
+        return gemini.GeminiError(f"A file could not be read or written on this computer: {exc.strerror or exc}.",
+                                  retryable=True)
+    error = gemini._explain(exc, defaults.DEFAULT_SETTINGS, 0, 1)
+    code = exc.code if isinstance(exc, errors.APIError) else None
+    if code is None:
+        return error
+    message = gemini._redact(str(exc.message or exc.status or "no details")).strip()
+    said = f" Google's message: {message}"
+    if code == 429:
+        return gemini.GeminiError(f"The limit of your Google account was reached.{said}",
+                                  retryable=True, account=True)
+    # Google also answers 403 when a batch or a file is gone.
+    if code == 404 or code == 403 and "may not exist" in message:
+        if model:
+            return gemini.GeminiError(f'Google does not offer batches with the model "{model}" to you, or '
+                                      f"an uploaded file is gone.{said}")
+        return gemini.GeminiError("Google does not have this batch or its answers. They may have been deleted, or "
+                                  f"belong to another Google project than the API key.{said}")
+    if error.retryable or error.account:
+        return error
+    return gemini.GeminiError(f"Google refused the request for the batch (error {code}).{said}")
 
 
 # --- The requests and the answers as JSON -----------------------------------
@@ -351,8 +395,9 @@ def _send_next() -> bool:
             keep_files = True
             log.warning("It is not clear whether batch %s was started", batch["token"])
             return False
-        error = gemini._explain(exc, settings, 0, 1)
-        if not isinstance(exc, (errors.APIError, *gemini._CONNECTION_ERRORS, *gemini._TIMEOUT_ERRORS)):
+        error = _explain(exc, settings["model"])
+        if not isinstance(exc, (errors.APIError, gemini.GeminiError, *gemini._CONNECTION_ERRORS,
+                                *gemini._TIMEOUT_ERRORS)):
             log.exception("Batch %s could not be sent", batch["token"])
         if code == 429:
             _put_back(batch["id"])
@@ -382,8 +427,9 @@ def _delete_files(google, files: list[str]) -> None:
 
 # --- Following ----------------------------------------------------------------
 
-def _age(moment: str) -> timedelta:
-    return datetime.now(timezone.utc) - datetime.fromisoformat(moment)
+def _age(moment: str) -> float:
+    """In seconds."""
+    return (datetime.now(timezone.utc) - datetime.fromisoformat(moment)).total_seconds()
 
 
 def _look_up(batch) -> None:
@@ -392,7 +438,7 @@ def _look_up(batch) -> None:
     if name:
         with db.tx() as conn:
             conn.execute("UPDATE batches SET status = 'waiting', name = ? WHERE id = ?", (name, batch["id"]))
-    elif _age(batch["sent_at"]).total_seconds() > LOOKUP_SECONDS:
+    elif _age(batch["sent_at"]) > LOOKUP_SECONDS:
         _put_back(batch["id"])
         _delete_files(_google(), db.loads(batch["files"], []))
 
@@ -426,11 +472,16 @@ def _store(batch, content: bytes) -> None:
     this can be repeated after an interruption."""
     waiting = {row["id"]: row for row in db.all_rows(
         "SELECT id, page_id, facts FROM jobs WHERE batch_id = ? AND status = 'running'", (batch["id"],))}
-    for line in content.decode("utf-8").splitlines():
+    # Not splitlines(), which also splits at characters inside the JSON.
+    for line in content.split(b"\n"):
         if not line.strip():
             continue
-        answer = json.loads(line)
-        job = waiting.get(int(answer.get("key") or 0))
+        try:
+            answer = json.loads(line)
+            job = waiting.get(int(answer.get("key") or 0))
+        except (ValueError, TypeError, AttributeError):
+            log.warning("A line in the answers of batch %s could not be read", batch["token"])
+            continue
         if job is None:
             continue
         facts = db.loads(job["facts"], {})
@@ -441,6 +492,8 @@ def _store(batch, content: bytes) -> None:
                 raise gemini.GeminiError("Gemini could not transcribe this page. Google's message: "
                                          + gemini._redact(message))
             jobs._finish(dict(job), read_answer(answer["response"], settings), facts)
+        except sqlite3.OperationalError:
+            raise  # such as a full disk. The answers are fetched again later.
         except Exception as error:
             if not isinstance(error, (gemini.GeminiError, UserError)):
                 log.exception("The answer for job %s could not be stored", job["id"])
@@ -453,14 +506,18 @@ def _follow() -> None:
             return
         try:
             (_check if batch["name"] else _look_up)(batch)
+            _refused_since.pop(batch["id"], None)
         except Exception as exc:
-            message = str(gemini._explain(exc, db.get_settings(), 0, 1))
-            log.warning("Batch %s could not be checked: %s", batch["token"], message)
-            if _age(batch["sent_at"]) > timedelta(hours=GIVE_UP_HOURS):
-                _close(batch["id"], "error", message)
-            else:
-                with db.tx() as conn:
-                    conn.execute("UPDATE batches SET error = ? WHERE id = ?", (message, batch["id"]))
+            error = _explain(exc)
+            log.warning("Batch %s could not be checked: %s", batch["token"], error)
+            # The answers are paid for, so only a clear no that lasts ends the wait.
+            if isinstance(exc, errors.APIError) and not error.retryable and not error.account:
+                since = _refused_since.setdefault(batch["id"], time.monotonic())
+                if time.monotonic() - since > GIVE_UP_HOURS * 3600:
+                    _close(batch["id"], "error", str(error))
+                    continue
+            with db.tx() as conn:
+                conn.execute("UPDATE batches SET error = ? WHERE id = ?", (str(error), batch["id"]))
 
 
 # --- For the rest of the app ---------------------------------------------------
@@ -483,7 +540,10 @@ def cancel(batch_id: int) -> None:
         try:
             _google().cancel(batch["name"])
         except Exception as exc:
-            raise UserError(str(gemini._explain(exc, db.get_settings(), 0, 1))) from None
+            if batch["id"] in _refused_since:  # Google does not have it any more
+                _close(batch_id, "cancelled")
+                return
+            raise UserError(str(_explain(exc))) from None
         with db.tx() as conn:
             conn.execute("UPDATE batches SET status = 'cancelling' WHERE id = ? AND status = 'waiting'",
                          (batch_id,))
@@ -502,6 +562,7 @@ def summary() -> dict:
 def recover() -> None:
     """After a start: a batch that was not sent yet is made again."""
     _stopping.clear()
+    _refused_since.clear()
     _hold.update(until=0.0, note=None)
     for row in db.all_rows("SELECT id FROM batches WHERE status = 'preparing'"):
         _put_back(row["id"])
