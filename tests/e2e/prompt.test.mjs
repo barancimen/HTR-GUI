@@ -34,7 +34,8 @@ test('editing and saving adds to the history', async () => {
   await page.waitForFunction(() => document.querySelectorAll('.prompt-history tbody tr').length === 2);
   assert.equal(await state(), 'All changes are saved.');
   assert.equal((await app.api('GET', '/prompt')).text, 'My second prompt.\nWith two lines.');
-  assert.match(await page.textContent('.prompt-history tbody tr:first-child'), /in use.*My second prompt/);
+  assert.match(await page.textContent('.prompt-history tbody tr:first-child'),
+    /^\d{1,2} \w{3,4} \d{4} \d\d:\d\d \(in use\)My second prompt/);
   assert.deepEqual(page.problems, []);
 });
 

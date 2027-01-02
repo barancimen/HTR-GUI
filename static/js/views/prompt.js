@@ -1,7 +1,7 @@
 // The prompt editor: the instructions that are sent with every page.
 
 import { get, put } from '../api.js';
-import { attempt, clear, formatDate, h, toast } from '../dom.js';
+import { attempt, clear, h, shortDate, toast } from '../dom.js';
 
 // Unsaved text is kept here while another view is open.
 const DRAFT_KEY = 'prompt-draft';
@@ -69,7 +69,7 @@ export async function mount(container) {
 
   function showHistory() {
     clear(historyBody).append(...prompt.history.map((entry) => h('tr', { dataset: { promptId: entry.id } },
-      h('td', null, formatDate(entry.created_at), entry.id === prompt.id ? ' (in use)' : ''),
+      h('td', null, shortDate(entry.created_at), entry.id === prompt.id ? ' (in use)' : ''),
       h('td', { class: 'prompt-preview' }, entry.preview),
       h('td', null, h('button', { type: 'button', onclick: (event) => showOld(entry.id, event.currentTarget) },
         'Show the full text')))));
@@ -82,7 +82,7 @@ export async function mount(container) {
     button.disabled = false;
     if (!entry || request !== lastShown) return;
     clear(oldPrompt).append(
-      h('h3', null, 'Prompt saved on ' + formatDate(entry.created_at)),
+      h('h3', null, 'Prompt saved on ' + shortDate(entry.created_at)),
       h('textarea', {
         class: 'prompt-old-text', rows: 20, cols: 100, readonly: true, value: entry.text,
         'aria-label': 'Full text of the chosen prompt',

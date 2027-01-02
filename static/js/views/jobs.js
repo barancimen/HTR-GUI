@@ -1,7 +1,7 @@
 // The queue: what is waiting, running and failed.
 
 import { get, post } from '../api.js';
-import { attempt, formatDate, h, toast } from '../dom.js';
+import { attempt, h, shortDate, toast } from '../dom.js';
 
 const REFRESH_MS = 2000;
 
@@ -51,15 +51,15 @@ export async function mount(container) {
     for (const [key] of COUNTS) setText(cells[key], String(jobs.counts[key]));
     syncRows(runningList, jobs.running, (job) => h('li', null,
       h('a', { href: '#/page/' + job.page_id }, `${job.document_name}, page ${job.page_number}`),
-      job.started_at ? `, started ${formatDate(job.started_at)}` : ''));
+      job.started_at ? `, started ${shortDate(job.started_at)}` : ''));
     noRunning.hidden = jobs.running.length > 0;
     syncRows(errorBody, jobs.errors, (job) => h('tr', null,
       h('td', null, h('a', { href: '#/page/' + job.page_id }, job.document_name)),
       h('td', null, h('a', { href: '#/page/' + job.page_id }, job.page_number)),
-      h('td', null, formatDate(job.finished_at)),
+      h('td', null, shortDate(job.finished_at)),
       h('td', { class: 'job-error' }, job.error)));
     syncRows(batchBody, jobs.batches, (batch) => h('tr', null,
-      h('td', null, batch.sent_at ? formatDate(batch.sent_at) : 'Not yet'),
+      h('td', null, batch.sent_at ? shortDate(batch.sent_at) : 'Not yet'),
       h('td', null, batch.pages),
       h('td', null, BATCH_STATES[batch.status],
         batch.error && h('p', { class: 'job-error' }, `The last check failed and is repeated. ${batch.error}`)),

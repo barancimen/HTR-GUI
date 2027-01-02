@@ -94,10 +94,13 @@ export function debounce(fn, wait) {
   return debounced;
 }
 
-export function formatDate(iso) {
-  if (!iso) return '';
+// "2026-11-20T09:30:00+00:00" becomes "20 Nov 2026 09:30" in the local time.
+export function shortDate(iso) {
   const date = new Date(iso);
-  return Number.isNaN(date.getTime()) ? iso : date.toLocaleString();
+  if (!iso || Number.isNaN(date.getTime())) return iso || '';
+  const day = date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
+  const time = date.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
+  return `${day} ${time}`;
 }
 
 // 0.0423 becomes "4.2%". null becomes an empty string.
