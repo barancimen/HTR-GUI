@@ -1,11 +1,10 @@
 """Text conventions: illustration labels, uncertain marks, diff, error rate."""
 
-import difflib
 import hashlib
 import re
 import unicodedata
 
-from rapidfuzz.distance import Levenshtein
+from rapidfuzz.distance import Indel, Levenshtein
 
 from . import defaults, patterns
 
@@ -26,6 +25,7 @@ _ILLUSTRATION = re.compile(_START + _ANY_LABEL, _LABEL_FLAGS)
 
 _FENCED = re.compile(r"\s*```(?:markdown|md)?\n(.*\n)?[ \t]*```\s*", re.DOTALL | re.IGNORECASE)
 _FENCE_LINE = re.compile(r"^[ \t]*```", re.MULTILINE)
+_WORD = re.compile(r"\w")
 _TOKEN = re.compile(r"\s+|\w+|[^\w\s]")
 
 
@@ -146,11 +146,38 @@ def word_diff(a: str, b: str) -> list[dict]:
         else:
             ops.append({"op": op, "text": "".join(tokens)})
 
-    matcher = difflib.SequenceMatcher(None, a_tokens, b_tokens, autojunk=False)
-    for tag, a1, a2, b1, b2 in matcher.get_opcodes():
-        if tag == "equal":
-            add("equal", a_tokens[a1:a2])
-        else:
-            add("delete", a_tokens[a1:a2])
-            add("insert", b_tokens[b1:b2])
+    a_done = b_done = 0
+    for a1, a2, b1, b2 in _changes(a_tokens, b_tokens):
+        add("equal", a_tokens[a_done:a1])
+        add("delete", a_tokens[a1:a2])
+        add("insert", b_tokens[b1:b2])
+        a_done, b_done = a2, b2
+    add("equal", a_tokens[a_done:])
     return ops
+
+
+def _changes(a: list[str], b: list[str]) -> list[tuple[int, int, int, int]]:
+    """The ranges of `a` and the ranges of `b` that replace them. Changes with
+    only spaces or punctuation of one line between them are one change."""
+    # Indel keeps the most words, but needs a bit of memory for every pair of
+    # tokens. Levenshtein needs little and is for very long texts.
+    method = Indel if len(a) * len(b) < 10 ** 9 else Levenshtein
+    joined: list[list[int]] = []
+    for step in method.opcodes(a, b):
+        if step.tag == "equal":
+            continue
+        if joined:
+            between = "".join(a[joined[-1][1]:step.src_start])
+            if "\n" not in between and not _WORD.search(between):
+                joined[-1][1], joined[-1][3] = step.src_end, step.dest_end
+                continue
+        joined.append([step.src_start, step.src_end, step.dest_start, step.dest_end])
+    changes = []
+    for a1, a2, b1, b2 in joined:
+        # Joining can put the same space or sign at an end of both sides.
+        while a1 < a2 and b1 < b2 and a[a1] == b[b1]:
+            a1, b1 = a1 + 1, b1 + 1
+        while a1 < a2 and b1 < b2 and a[a2 - 1] == b[b2 - 1]:
+            a2, b2 = a2 - 1, b2 - 1
+        changes.append((a1, a2, b1, b2))
+    return changes

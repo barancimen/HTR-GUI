@@ -214,3 +214,34 @@ def test_word_diff_ops():
         {"op": "insert", "text": "dog"},
         {"op": "equal", "text": " sat"},
     ]
+
+
+@pytest.mark.parametrize("a, b, expected", [
+    # Spaces and signs between changed words do not break up the change.
+    ("He said that", "She told us that", "[He said|She told us] that"),
+    ("a, b, c, d", "x, y, z, d", "[a, b, c|x, y, z], d"),
+    ("the cat sat", "the big fat cat sat", "the [|big fat ]cat sat"),
+    # Lines that stayed are still recognised.
+    ("- one\n- write to {?Ann?}", "- one\n- two\n- write to Ann", "- one\n- [|two\n- ]write to [{?|]Ann[?}|]"),
+    ("one\ntwo\nthree", "one\nthree", "one\n[two\n|]three"),
+    ("old\nbad", "new\ngood", "[old|new]\n[bad|good]"),
+])
+def test_word_diff_is_readable(a, b, expected):
+    shown, ops = "", textops.word_diff(a, b) + [{"op": "equal", "text": ""}]
+    for op, following in zip(ops, ops[1:] + ops[-1:]):
+        if op["op"] == "equal":
+            shown += op["text"]
+        elif op["op"] == "delete":
+            shown += f"[{op['text']}|" + ("" if following["op"] == "insert" else "]")
+        else:
+            shown += ("" if shown.endswith("|") else "[|") + op["text"] + "]"
+    assert shown == expected
+
+
+def test_word_diff_of_repetitive_text_is_quick():
+    loop = "the same line again. " * 6000
+    started = time.perf_counter()
+    textops.word_diff(loop, "some other words, " * 100)
+    ops = textops.word_diff(loop, "the same line once more. " * 5000)
+    assert time.perf_counter() - started < 5
+    assert "".join(op["text"] for op in ops if op["op"] != "insert") == loop
