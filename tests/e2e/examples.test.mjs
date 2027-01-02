@@ -138,3 +138,80 @@ test('lists a hundred pages at a time, and the examples first when there are man
     /^100 pages selected\.( \d+ of them are not in the list below\.)?$/);
   await close();
 });
+
+test('selects every matching page, and keeps the selection and the length of the list while a page is open', async () => {
+  await open();
+  const rows = page.locator('.example-pages tbody tr');
+  const selected = () => page.locator('.examples-selected').innerText();
+  const show = page.locator('.examples-filters select').nth(1);
+  await show.selectOption('all');
+  await button('Select all 135 matching').click();
+  assert.equal(await selected(), '135 pages selected. 35 of them are not in the list below.');
+  await button('Show all 135').click();
+  assert.ok(await page.locator('.select-matching').isHidden());
+  await rows.first().locator('.page-link').click();
+  await page.locator('.page-view').waitFor();
+  await page.goBack();
+  await rows.first().waitFor();
+  assert.equal(await rows.count(), 135);
+  assert.equal(await selected(), '135 pages selected.');
+
+  // Many pages are only sent again after a question that says the price.
+  const asked = [];
+  page.on('dialog', (dialog) => { asked.push(dialog.message()); dialog.dismiss(); });
+  await button('Send again to measure the error rate').click();
+  await page.locator('.examples-actions .batch-choice input').check();
+  await button('Send again to measure the error rate').click();
+  assert.deepEqual(asked, [
+    'This sends 135 pages to the model, now and at the normal price. Do you want to start?',
+    'This sends 135 pages to the model, as a batch at half price. Do you want to start?',
+  ]);
+  assert.equal((await app.api('GET', '/jobs')).active, false);
+
+  await button('Select none').click();
+  await rows.first().locator('.select-page').check();
+  const sent = page.waitForRequest('**/api/transcribe');
+  await button('Send again to measure the error rate').click();
+  assert.deepEqual((await sent).postDataJSON(), { page_ids: [(await overview()).pages[0].id], batch: true });
+  await app.waitForQueue();
+  await close();
+});
+
+test('loads the pages again only when the queue has changed, and leaves unchanged parts alone', async () => {
+  const jobs = await app.api('GET', '/jobs');
+  const first = (await overview()).pages[0].id;
+  let changed = { batch: 1 };
+  page = await openPage(browser);
+  await page.route('**/api/jobs', (route) => route.fulfill({
+    json: { ...jobs, active: true, counts: { ...jobs.counts, ...changed } },
+  }));
+  let state = { job_status: 'queued', job_batch: true };
+  let loads = 0;
+  await page.route('**/api/examples/overview', async (route) => {
+    loads += 1;
+    const answer = await (await route.fetch()).json();
+    Object.assign(answer.pages.find((item) => item.id === first), state);
+    await route.fulfill({ json: answer });
+  });
+  const polled = async (times) => {
+    for (let i = 0; i < times; i += 1) await page.waitForResponse((response) => response.url().endsWith('/api/jobs'));
+  };
+  await page.goto(app.baseUrl + '/#/examples');
+  const show = page.locator('.examples-filters select').nth(1);
+  await show.selectOption('all');
+  const job = page.locator(`.example-pages tr[data-page-id="${first}"] .page-job`);
+  assert.equal(await job.innerText(), 'Waiting for a batch');
+  await page.evaluate(() => {
+    window.parts = ['.choose-style', '.examples-filters option', '#examples-styles option', '.examples-summary a']
+      .map((selector) => document.querySelector(selector));
+  });
+  await polled(4); // the menu asks as well
+  assert.equal(loads, 1);
+
+  state = { job_status: 'running', job_batch: true };
+  changed = { batch: 2 };
+  await job.filter({ hasText: 'In a batch' }).waitFor();
+  assert.equal(loads, 2);
+  assert.ok(await page.evaluate(() => window.parts.every((node) => node.isConnected)));
+  await close();
+});

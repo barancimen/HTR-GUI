@@ -3,7 +3,7 @@
 
 import { get, patch, post } from '../api.js';
 import { createBatchChoice } from '../batch-choice.js';
-import { attempt, clear, formatPercent, h, toast } from '../dom.js';
+import { attempt, formatPercent, h, toast } from '../dom.js';
 import { choosePages, countPages, sortStyles, styleLabel, summarizeStyles } from './examples/model.js';
 import { createPageTable } from './examples/page-table.js';
 
@@ -15,21 +15,28 @@ const LIST_STEP = 100;  // rows listed at first, and added by "Show more"
 // does not lose them.
 const filters = { style: null, examples: 'all', sort: 'library' };
 const styleSort = { key: 'mean_cer', descending: true };
+const selected = new Set();
+let listed = LIST_STEP; // how many of the matching pages may be listed
 let filtersChosen = false;
+
+// What the pages depend on: how many jobs are in which state.
+async function queueState() {
+  const { counts, batches } = await get('/jobs');
+  return JSON.stringify([counts, batches.map(({ id, status }) => [id, status])]);
+}
 
 export async function mount(container) {
   let pages = [];
   let pagesById = new Map();
   let maxExamples = 0;
   let changes = 0;        // grows with every saved change, to notice outdated answers
-  let queueActive = false;
+  let loadedFor = null;   // the state of the queue that the shown pages belong to
   let orderOutdated = false;
   let busy = false;       // an action on the selected pages is running
   let left = false;
   let timer = null;
-  let listed = LIST_STEP; // how many of the matching pages may be listed
-  let matching = 0;
-  const selected = new Set();
+  let matching = [];      // the ids of the pages that match the filters, listed or not
+  const written = new Map();
 
   // --- The parts of the view ---
 
@@ -71,6 +78,7 @@ export async function mount(container) {
     `Show ${LIST_STEP} more`);
   const allButton = h('button', { type: 'button', class: 'show-all', onclick: () => listMore(Infinity) });
   const more = h('p', { class: 'examples-more', hidden: true }, moreButton, ' ', allButton);
+  const selectMatchingButton = h('button', { type: 'button', class: 'select-matching', onclick: () => select(matching) });
   const selectedCount = h('p', { class: 'examples-selected', role: 'status' });
   const bulkStyle = h('input', {
     type: 'text', class: 'bulk-style', list: STYLES_LIST_ID, autocomplete: 'off',
@@ -118,6 +126,7 @@ export async function mount(container) {
         selectedCount,
         h('p', null,
           h('button', { type: 'button', class: 'select-all', onclick: () => select(table.shownIds()) }, 'Select all shown'), ' ',
+          selectMatchingButton, ' ',
           h('button', { type: 'button', class: 'select-none', onclick: () => select(null) }, 'Select none')),
         h('p', null, useButton, ' ', stopButton),
         h('p', null, h('label', null, 'Style for the selected pages ', bulkStyle), ' ', styleButton,
@@ -151,13 +160,23 @@ export async function mount(container) {
     pagesById = new Map(pages.map((page) => [page.id, page]));
     maxExamples = overview.max_examples;
     for (const id of selected) if (!pagesById.has(id)) selected.delete(id);
+    matching = matching.filter((id) => pagesById.has(id));
     showStyleNames(styles);
     table.update(pages);
     showNumbers();
   }
 
+  // Fills a part again only when its content is another one. New buttons and
+  // options would take away the focus, close an open list and lose a click.
+  function fill(node, content, build) {
+    const key = JSON.stringify(content);
+    if (written.get(node) === key) return;
+    written.set(node, key);
+    node.replaceChildren(...build());
+  }
+
   function showStyleNames(styles) {
-    clear(stylesList).append(...styles.map((style) => h('option', { value: style })));
+    fill(stylesList, styles, () => styles.map((style) => h('option', { value: style })));
   }
 
   // Everything except the order of the list, which arrange() decides.
@@ -165,11 +184,11 @@ export async function mount(container) {
     empty.hidden = pages.length > 0;
     content.hidden = pages.length === 0;
     const examples = pages.filter((page) => page.is_example).length;
-    clear(summary).append(
+    fill(summary, [pages.length, examples, maxExamples], () => [
       `You have ${pages.length} corrected ${pages.length === 1 ? 'page' : 'pages'}, and ${examples} of them `
       + `${examples === 1 ? 'is' : 'are'} ticked as ${examples === 1 ? 'an example' : 'examples'}. At most `,
       h('a', { href: '#/settings' }, `${maxExamples} ${maxExamples === 1 ? 'example is' : 'examples are'} sent with one request`),
-      '.');
+      '.']);
 
     const styles = summarizeStyles(pages);
     showStyleTable(styles);
@@ -177,9 +196,11 @@ export async function mount(container) {
     if (filters.style !== null && !styles.some((row) => row.style === filters.style)) {
       styles.push({ style: filters.style, corrected: 0 });
     }
-    clear(styleFilter).append(h('option', { value: 'all' }, 'All styles'),
-      ...styles.map((row) => h('option', { value: '=' + row.style }, `${styleLabel(row.style)} (${row.corrected})`)));
-    styleFilter.value = filters.style === null ? 'all' : '=' + filters.style;
+    fill(styleFilter, styles.map((row) => [row.style, row.corrected]), () => [
+      h('option', { value: 'all' }, 'All styles'),
+      ...styles.map((row) => h('option', { value: '=' + row.style }, `${styleLabel(row.style)} (${row.corrected})`))]);
+    const value = filters.style === null ? 'all' : '=' + filters.style;
+    if (styleFilter.value !== value) styleFilter.value = value;
     showSelection();
   }
 
@@ -189,7 +210,8 @@ export async function mount(container) {
       else header.removeAttribute('aria-sort');
     }
     const focused = stylesBody.contains(document.activeElement) ? document.activeElement.dataset.style : null;
-    stylesBody.replaceChildren(...sortStyles(styles, styleSort).map((row) => h('tr', null,
+    const sorted = sortStyles(styles, styleSort);
+    fill(stylesBody, [filters.style, sorted], () => sorted.map((row) => h('tr', null,
       h('th', { scope: 'row' }, h('button', {
         type: 'button',
         class: 'choose-style',
@@ -202,7 +224,8 @@ export async function mount(container) {
       h('td', null, row.mean_cer === null ? 'Not measured' : formatPercent(row.mean_cer)),
       h('td', null, row.measured))));
     if (focused !== null) {
-      [...stylesBody.querySelectorAll('button')].find((button) => button.dataset.style === focused)?.focus();
+      const button = [...stylesBody.querySelectorAll('button')].find((item) => item.dataset.style === focused);
+      if (button !== document.activeElement) button?.focus();
     }
   }
 
@@ -226,11 +249,13 @@ export async function mount(container) {
     orderOutdated = false;
     if (fromTheTop) listed = LIST_STEP;
     const chosen = choosePages(pages, filters);
-    matching = chosen.length;
+    matching = chosen.map((page) => page.id);
     table.show(chosen.slice(0, listed));
-    more.hidden = matching <= listed;
-    moreButton.hidden = matching - listed <= LIST_STEP;
-    allButton.textContent = `Show all ${matching}`;
+    more.hidden = matching.length <= listed;
+    moreButton.hidden = matching.length - listed <= LIST_STEP;
+    allButton.textContent = `Show all ${matching.length}`;
+    selectMatchingButton.hidden = matching.length <= listed;
+    selectMatchingButton.textContent = `Select all ${matching.length} matching`;
     showSelection();
   }
 
@@ -241,9 +266,9 @@ export async function mount(container) {
 
   function showSelection() {
     const shown = new Set(table.shownIds());
-    if (!matching) shownCount.textContent = 'No corrected page matches these filters.';
-    else if (shown.size < matching) {
-      shownCount.textContent = `${matching} of ${countPages(pages.length)} match, and the first ${shown.size} are listed.`;
+    if (!matching.length) shownCount.textContent = 'No corrected page matches these filters.';
+    else if (shown.size < matching.length) {
+      shownCount.textContent = `${matching.length} of ${countPages(pages.length)} match, and the first ${shown.size} are listed.`;
     } else shownCount.textContent = `${shown.size} of ${countPages(pages.length)} shown.`;
     const hidden = [...selected].filter((id) => !shown.has(id)).length;
     selectedCount.textContent = (selected.size ? `${countPages(selected.size)} selected.` : 'No pages are selected.')
@@ -298,7 +323,6 @@ export async function mount(container) {
     if (!batchChoice.confirm(sendable.length)) return false;
     const { queued, skipped } = await post('/transcribe', { page_ids: ids, batch: batchChoice.chosen() });
     changes += 1;
-    queueActive = true;
     toast(`${countPages(queued)} will be transcribed again.`
       + (skipped ? ` ${countPages(skipped)} ${skipped === 1 ? 'was' : 'were'} skipped, because the scan is missing or the page is already waiting.` : ''));
     return true;
@@ -306,27 +330,25 @@ export async function mount(container) {
 
   // --- Following the queue ---
 
-  // Loads once more after the queue has stopped, to get the last results.
-  // A failure is not reported, because the next round tries again.
+  // Loads the pages only when the queue has changed, because there can be
+  // thousands of them and a batch can take two days. The queue is read first,
+  // so that a change in between is noticed in the next round. A failure is
+  // not reported, because the next round tries again.
   async function follow() {
-    // sendAgain() may set queueActive again while the answer is on its way.
-    const wasActive = queueActive;
-    queueActive = false;
     try {
-      const { active } = await get('/jobs');
+      const state = await queueState();
       if (left) return;
-      if (active) queueActive = true;
-      if (active || wasActive) {
+      if (state !== loadedFor) {
         await load();
+        loadedFor = state;
         orderOutdated = true;
       }
       if (!left && orderOutdated && !table.hasFocus()) arrange();
-    } catch (error) {
-      queueActive = queueActive || wasActive;
-    }
+    } catch (error) { /* see above */ }
     if (!left) timer = setTimeout(follow, POLL_MS);
   }
 
+  loadedFor = await queueState().catch(() => null);
   await load();
   // With many corrected pages, the ones that are sent to the model are the
   // ones to look at first. This is decided once, and not against a choice
@@ -340,7 +362,7 @@ export async function mount(container) {
   } else {
     arrange();
   }
-  timer = setTimeout(follow, 0);
+  timer = setTimeout(follow, POLL_MS);
 
   return async () => {
     left = true;
