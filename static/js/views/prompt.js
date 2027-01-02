@@ -2,9 +2,10 @@
 
 import { get, put } from '../api.js';
 import { attempt, clear, h, shortDate, toast } from '../dom.js';
+import { recall, remember } from '../storage.js';
 
-// Unsaved text is kept here while another view is open.
-const DRAFT_KEY = 'prompt-draft';
+// Unsaved text is kept here while another view is open or the app is closed.
+const DRAFT_KEY = 'htr.prompt-draft';
 
 // A textarea turns every line ending into \n, so compare in that form.
 const normalise = (text) => text.replace(/\r\n?/g, '\n');
@@ -16,7 +17,7 @@ export async function mount(container) {
   let saving = null;
   let lastShown = 0;
 
-  const draft = sessionStorage.getItem(DRAFT_KEY);
+  const draft = recall(DRAFT_KEY);
   const restored = draft !== null && draft !== saved;
 
   const textarea = h('textarea', {
@@ -34,11 +35,8 @@ export async function mount(container) {
   function update() {
     const dirty = textarea.value !== saved;
     state.textContent = dirty ? 'There are unsaved changes.' : 'All changes are saved.';
-    if (dirty) sessionStorage.setItem(DRAFT_KEY, textarea.value);
-    else {
-      sessionStorage.removeItem(DRAFT_KEY);
-      restoredNotice.hidden = true;
-    }
+    remember(DRAFT_KEY, dirty ? textarea.value : null);
+    if (!dirty) restoredNotice.hidden = true;
   }
 
   function replaceText(text) {

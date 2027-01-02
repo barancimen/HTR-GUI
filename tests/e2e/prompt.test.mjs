@@ -62,3 +62,32 @@ test('coming back during a save shows what was saved', async () => {
   await page.unroute('**/api/prompt');
   assert.deepEqual(page.problems, []);
 });
+
+test('unsaved text outlives the tab and can be discarded', async () => {
+  const saved = await text();
+  await page.fill('#prompt-text', 'A draft.');
+  const next = await page.context().newPage();
+  await page.close();
+  page = next;
+  page.problems = [];
+  await page.goto(app.baseUrl + '/#/prompt');
+  await page.waitForSelector('#prompt-text');
+  assert.equal(await text(), 'A draft.');
+  await button('Discard the unsaved changes').click();
+  assert.equal(await text(), saved);
+  assert.equal(await state(), 'All changes are saved.');
+});
+
+test('the prompt can be edited when the browser blocks storage', async () => {
+  const blocked = await openPage(browser);
+  await blocked.addInitScript(() => {
+    for (const name of ['localStorage', 'sessionStorage']) {
+      Object.defineProperty(window, name, { get() { throw new DOMException('Blocked', 'SecurityError'); } });
+    }
+  });
+  await blocked.goto(app.baseUrl + '/#/prompt');
+  await blocked.fill('#prompt-text', 'Without storage.');
+  assert.equal(await blocked.textContent('.prompt-state'), 'There are unsaved changes.');
+  assert.deepEqual(blocked.problems, []);
+  await blocked.context().close();
+});
