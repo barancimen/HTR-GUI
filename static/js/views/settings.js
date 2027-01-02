@@ -12,14 +12,31 @@ const CREDENTIAL_TEXT = {
   fake: 'The app runs in test mode. It makes up transcriptions and sends nothing to Google.',
 };
 
+// The settings that belong together. One that is not named here is shown last,
+// under "Other".
+const GENERAL_GROUPS = [
+  ['Scans', ['library_dir', 'pdf_dpi']],
+  ['Model', ['model', 'thinking_level', 'temperature', 'max_output_tokens', 'media_resolution', 'example_media_resolution']],
+  ['Examples', ['max_examples', 'examples_prefer_same_style']],
+  ['Requests', ['concurrency', 'max_retries', 'request_timeout_s']],
+  ['Uncertain text', ['uncertain_regex']],
+];
+const IMAGE_GROUPS = [
+  ['Size and format', ['rotate', 'max_side', 'grayscale', 'jpeg_quality']],
+  ['Shadows and noise', ['flatten_background', 'flatten_kernel', 'denoise']],
+  ['Contrast', ['autocontrast', 'clip_low', 'clip_high', 'clahe', 'clahe_clip', 'clahe_grid', 'gamma']],
+  ['Sharpness', ['sharpen', 'sharpen_radius']],
+  ['Black and white', ['binarize', 'binarize_block', 'binarize_c']],
+];
+
 export async function mount(container) {
   const [settings, credential] = await Promise.all([get('/settings'), get('/credential')]);
   container.classList.add('settings-view');
   container.append(
     h('h1', null, 'Settings'),
-    credentialSection(credential),
-    generalSection(settings),
-    imageSection(settings));
+    h('div', { class: 'settings-columns' },
+      h('div', null, credentialSection(credential), generalSection(settings)),
+      imageSection(settings)));
 }
 
 // --- Google credential ------------------------------------------------------
@@ -65,13 +82,14 @@ function credentialSection(credential) {
 // --- The two forms ----------------------------------------------------------
 
 function generalSection(settings) {
-  const folder = h('p', { class: 'library-folder' });
+  const folder = h('p', { class: 'help' });
   const scanOffer = h('div', { class: 'scan-offer', hidden: true });
   const showFolder = (path) => { folder.textContent = 'The scans are read from ' + path + '.'; };
   showFolder(settings.library_dir);
 
   const form = settingsForm({
     spec: settings.spec,
+    groups: GENERAL_GROUPS,
     values: settings.values,
     defaults: settings.defaults,
     idPrefix: 'setting',
@@ -92,6 +110,7 @@ function generalSection(settings) {
 function imageSection(settings) {
   const form = settingsForm({
     spec: settings.preprocess_spec,
+    groups: IMAGE_GROUPS,
     values: settings.values.preprocess,
     defaults: settings.defaults.preprocess,
     idPrefix: 'image',
@@ -101,14 +120,14 @@ function imageSection(settings) {
   });
   return h('section', { class: 'settings-image' },
     h('h2', null, 'Default image settings'),
-    h('p', null, 'These settings prepare each scan before it is sent. They apply to every page that has no '
+    h('p', { class: 'help' }, 'These settings prepare each scan before it is sent. They apply to every page that has no '
       + 'settings of its own. You can try them out with a live preview on any page.'),
     form);
 }
 
 // A form with one control per entry of spec. save gets the changed values
 // and returns all values as the server stored them.
-function settingsForm({ spec, values, defaults, idPrefix, slider, defaultsMessage, save }) {
+function settingsForm({ spec, groups, values, defaults, idPrefix, slider, defaultsMessage, save }) {
   let stored = values;
   const message = createMessage();
   const button = h('button', { type: 'submit', class: 'primary' }, 'Save');
@@ -142,10 +161,19 @@ function settingsForm({ spec, values, defaults, idPrefix, slider, defaultsMessag
 
   // The server checks the values, so its messages are the ones to show.
   return h('form', { class: 'settings-form', novalidate: true, onsubmit: submit },
-    fields.map((field) => field.node),
+    groupFields(fields, groups),
     h('p', { class: 'actions' }, button, ' ',
       h('button', { type: 'button', onclick: fillDefaults }, 'Put back the defaults')),
     message.node);
+}
+
+function groupFields(fields, groups) {
+  const named = new Set(groups.flatMap(([, keys]) => keys));
+  const other = fields.filter((field) => !named.has(field.key)).map((field) => field.key);
+  return [...groups, ['Other', other]].map(([title, keys]) => {
+    const nodes = keys.map((key) => fields.find((field) => field.key === key)?.node).filter(Boolean);
+    return nodes.length > 0 && h('fieldset', { class: 'settings-group' }, h('legend', null, title), nodes);
+  });
 }
 
 function isUnchanged(field, sent) {

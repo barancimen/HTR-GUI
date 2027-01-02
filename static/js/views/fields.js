@@ -28,8 +28,7 @@ export function createField(entry, { value, defaultValue, idPrefix = 'setting', 
 
   const label = h('label', { for: id }, entry.label);
   const node = h('div', { class: 'field field-' + entry.type, dataset: { key: entry.key } },
-    entry.type === 'bool' ? [control.nodes, ' ', label] : [label, ' ', control.nodes],
-    defaultNote,
+    label, h('div', { class: 'field-control' }, control.nodes, defaultNote),
     helpId && h('p', { id: helpId, class: 'help' }, entry.help));
   node.addEventListener('input', showDefault);
   write(value);
