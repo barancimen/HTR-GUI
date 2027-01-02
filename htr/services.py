@@ -76,7 +76,8 @@ def add_version(page_id: int, text: str, source: str, *, model: str | None = Non
                 prompt_id: int | None = None, params: dict | None = None,
                 example_page_ids: list[int] | None = None, usage: dict | None = None) -> int:
     """Store a new version. It becomes the current one unless the user has
-    already marked the page as corrected."""
+    already marked the page as corrected. One from the model does not take the
+    place of text that the user wrote or changed either."""
     with db.tx() as conn:
         page = get_page(page_id)
         text = textops.label_illustrations(text, page["source_file"], page["page_number"])
@@ -89,10 +90,19 @@ def add_version(page_id: int, text: str, source: str, *, model: str | None = Non
             (page_id, number, source, text, text, model, prompt_id, db.dumps(params),
              db.dumps(example_page_ids), db.dumps(usage), created, created)).lastrowid
         conn.execute("UPDATE pages SET version_seq = ? WHERE id = ?", (number, page_id))
-        if page["status"] != "corrected":
+        if page["status"] != "corrected" and not (source == "model" and _holds_own_text(page)):
             conn.execute("UPDATE pages SET current_version_id = ?, status = 'transcribed' "
                          "WHERE id = ?", (version_id, page_id))
     return version_id
+
+
+def _holds_own_text(page: sqlite3.Row) -> bool:
+    """Whether the user wrote or changed the current text of the page."""
+    version = db.one_row("SELECT * FROM versions WHERE id = ?", (page["current_version_id"],))
+    if version is None:
+        return False
+    return version["text"] != version["original_text"] or (
+        version["source"] == "manual" and bool(version["text"].strip()))
 
 
 def add_manual_version(page_id: int, text: str | None, copy_of: int | None) -> int:

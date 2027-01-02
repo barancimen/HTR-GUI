@@ -150,7 +150,7 @@ def test_only_a_page_with_a_version_can_be_corrected(api, ids):
 
 
 def test_new_version_becomes_current_unless_corrected(api, ids):
-    add(api, ids[0], "one")
+    add_model(ids[0], "one")
     second = add_model(ids[0], "two")
     assert page(api, ids[0])["current_version_id"] == second
     patch(api, ids[0], status="corrected")
@@ -160,6 +160,32 @@ def test_new_version_becomes_current_unless_corrected(api, ids):
     assert (detail["status"], detail["current_version_id"]) == ("corrected", second)
     assert [v["number"] for v in detail["versions"]] == [1, 2, 3, 4]
     assert [v["is_current"] for v in detail["versions"]] == [False, True, False, False]
+
+
+def test_a_late_transcription_does_not_replace_own_text(api, ids):
+    def current():
+        return page(api, ids[0])["current_version_id"]
+
+    blank = add(api, ids[0], " \n")["id"]
+    assert current() == blank
+    first = add_model(ids[0], "one")
+    assert current() == first
+    api.put(f"/api/versions/{first}", json={"text": "one, corrected by hand"})
+    second = add_model(ids[0], "two")
+    detail = page(api, ids[0])
+    assert (detail["status"], detail["current_version_id"]) == ("transcribed", first)
+    assert detail["versions"][-1]["id"] == second
+    # The user can still choose it, and as long as it is unchanged the next one replaces it.
+    assert patch(api, ids[0], current_version_id=second).json()["current_version_id"] == second
+    assert add_model(ids[0], "three") == current()
+    # A version made by hand becomes the current one as before, and then stays.
+    own = add(api, ids[0], "typed")["id"]
+    assert current() == own
+    add_model(ids[0], "four")
+    assert current() == own
+    api.put(f"/api/versions/{own}", json={"text": ""})  # emptied by the user
+    add_model(ids[0], "five")
+    assert current() == own
 
 
 def test_changing_the_current_version_clears_corrected(api, ids):
