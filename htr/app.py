@@ -414,8 +414,8 @@ def put_credential(body: CredentialBody):
 
 
 @api.get("/search")
-def search(q: str = "", case: bool = False, limit: Limit = 500):
-    return queries.search(q, case, limit)
+def search(q: str = "", case: bool = False, limit: Limit = 500, document_id: int | None = None):
+    return queries.search(q, case, limit, document_id)
 
 
 # --- The application --------------------------------------------------------

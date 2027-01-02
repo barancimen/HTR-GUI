@@ -672,6 +672,21 @@ def test_search(api, ids):
     assert api.get("/api/search?q=").json() == {"total": 0, "truncated": False, "matches": []}
 
 
+def test_search_in_one_document_and_beyond_the_first_matches(api, ids):
+    add(api, ids[0], "a line\n" * 1200)
+    add(api, ids[4], "a line")
+    found = lambda **query: api.get("/api/search", params={"q": "line", **query}).json()
+    first = found()
+    assert (first["total"], first["truncated"], len(first["matches"])) == (1201, True, 500)
+    more = found(limit=5000)
+    assert (more["total"], more["truncated"], len(more["matches"])) == (1201, False, 1201)
+    assert more["matches"][:500] == first["matches"]
+    only = found(document_id=page(api, ids[4])["document_id"])
+    assert (only["total"], [match["page_id"] for match in only["matches"]]) == (1, [ids[4]])
+    for query in ("line", ""):
+        refused(api.get(f"/api/search?q={query}&document_id=99"), 404)
+
+
 def test_export(api, ids, folders):
     add(api, ids[0], "first")
     add(api, ids[2], "\nthird\n")

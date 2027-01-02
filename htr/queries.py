@@ -341,13 +341,16 @@ def styles() -> list[str]:
 
 # --- Search -----------------------------------------------------------------
 
-def search(query: str, case_sensitive: bool, limit: int) -> dict:
+def search(query: str, case_sensitive: bool, limit: int, document_id: int | None = None) -> dict:
+    where, args = ("", ()) if document_id is None else ("WHERE p.document_id = ?", (document_id,))
+    if document_id is not None:
+        services.get_document(document_id)
     if not query:
         return {"total": 0, "truncated": False, "matches": []}
     rows = in_library_order(db.all_rows(
         "SELECT p.id, p.document_id, p.page_number, v.id AS version_id, v.text, "
         "d.name AS document_name FROM pages p JOIN documents d ON d.id = p.document_id "
-        "JOIN versions v ON v.id = p.current_version_id"))
+        f"JOIN versions v ON v.id = p.current_version_id {where}", args))
     try:
         total, found = patterns.search(unicodedata.normalize("NFC", query), case_sensitive,
                                        [row["text"] for row in rows], limit)
