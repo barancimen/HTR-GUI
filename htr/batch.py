@@ -17,13 +17,14 @@ batch is looked up at Google by its token instead of being sent again.
 
 import asyncio
 import base64
+import hashlib
 import json
 import logging
 import secrets
 import sqlite3
 import threading
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from google.genai import errors, types
@@ -46,7 +47,8 @@ FILE_TIMEOUT_MS = 300_000   # for each part of an upload or a download
 STOP_SECONDS = 3            # to wait for a request that is under way when the app stops
 
 OPEN = ("preparing", "sending", "waiting", "cancelling")
-_UNCLEAR_CODES = {408, 500, 502, 503, 504}
+_UNCLEAR_CODES = gemini.RETRYABLE_CODES - {429}
+MAX_LOOKUP_BATCHES = 500
 
 # Why no batch is sent now. open: the batches that were open when Google had no
 # room, until one of them ends. pages: the size of the next batch while smaller
@@ -80,11 +82,20 @@ class Google:
             model=model, src=file_name, config=types.CreateBatchJobConfig(
                 display_name=token, http_options=self._options(CREATE_TIMEOUT_MS))).name
 
-    def find(self, token: str) -> str | None:
-        for batch in gemini._get_client().batches.list(config=types.ListBatchJobsConfig(
-                page_size=100, http_options=self._options())):
+    def find(self, token: str, since: datetime | None = None) -> str | None:
+        cutoff = since - timedelta(hours=1) if since is not None else None
+        for seen, batch in enumerate(gemini._get_client().batches.list(config=types.ListBatchJobsConfig(
+                page_size=100, http_options=self._options())), 1):
             if batch.display_name == token:
                 return batch.name
+            created = getattr(batch, "create_time", None)
+            if cutoff is not None and created is not None:
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                if created < cutoff:
+                    break
+            if seen >= MAX_LOOKUP_BATCHES:
+                break
         return None
 
     def state(self, name: str) -> tuple[str, str | None, str | None]:
@@ -142,7 +153,7 @@ class FakeGoogle:
             {"token": token, "file": file_name, "model": model, "at": time.time(), "cancelled": False}))
         return name
 
-    def find(self, token: str) -> str | None:
+    def find(self, token: str, since: datetime | None = None) -> str | None:
         for path in self._path("x").parent.glob("batches-*"):
             if json.loads(path.read_text())["token"] == token:
                 return path.name.replace("-", "/", 1)
@@ -165,9 +176,9 @@ class FakeGoogle:
             image = base64.b64decode(request["contents"][-1]["parts"][0]["inlineData"]["data"], validate=True)
             examples = [None] * (len(request["contents"]) // 2)
             try:
+                system_prompt = ((request.get("systemInstruction") or {}).get("parts") or [{}])[0].get("text", "")
                 result = await gemini._fake_transcribe(
-                    request["systemInstruction"]["parts"][0]["text"], image, examples,
-                    {"model": batch["model"]})
+                    system_prompt, image, examples, {"model": batch["model"]})
             except gemini.GeminiError as error:
                 return {"key": line["key"], "error": {"code": 3, "message": str(error)}}
             usage = result.usage
@@ -230,22 +241,31 @@ def request_json(request: dict, example_uris: list[str]) -> dict:
     """The request for one page. Its example images are uploaded files, because
     the same ones go with many pages."""
     settings = request["settings"]
+    example_level = gemini._resolution(settings, "example_media_resolution")
+    page_level = gemini._resolution(settings, "media_resolution")
+
+    def image_turn(media: dict, level: types.PartMediaResolutionLevel | None) -> dict:
+        part = dict(media)
+        if level is not None:
+            part["mediaResolution"] = {"level": level.value}
+        return {"role": "user", "parts": [part, {"text": defaults.USER_INSTRUCTION}]}
+
     contents = []
-    for content in gemini.build_contents(request["image_jpeg"], request["examples"], settings):
-        contents.append(content.model_dump(mode="json", by_alias=True, exclude_none=True))
-    for content, uri in zip(contents[:-1:2], example_uris, strict=True):
-        part = content["parts"][0]
-        del part["inlineData"]
-        part["fileData"] = {"fileUri": uri, "mimeType": "image/jpeg"}
-    # The SDK writes the variant of base64 that is meant for addresses.
-    contents[-1]["parts"][0]["inlineData"]["data"] = base64.b64encode(request["image_jpeg"]).decode()
+    for example, uri in zip(request["examples"], example_uris, strict=True):
+        contents.append(image_turn({"fileData": {"fileUri": uri, "mimeType": "image/jpeg"}}, example_level))
+        contents.append({"role": "model", "parts": [{"text": example.text}]})
+    contents.append(image_turn({
+        "inlineData": {"mimeType": "image/jpeg",
+                       "data": base64.b64encode(request["image_jpeg"]).decode()}}, page_level))
     options = {}
     if settings.get("thinking_level"):
         options["thinkingConfig"] = {"thinkingLevel": settings["thinking_level"].upper()}
     for ours, theirs in (("temperature", "temperature"), ("max_output_tokens", "maxOutputTokens")):
         if settings.get(ours) not in (None, ""):
             options[theirs] = settings[ours]
-    result = {"contents": contents, "generationConfig": options}
+    result: dict = {"contents": contents}
+    if options:
+        result["generationConfig"] = options
     if request["system_prompt"]:
         result["systemInstruction"] = {"parts": [{"text": request["system_prompt"]}]}
     return result
@@ -257,12 +277,12 @@ def read_answer(answer: dict, settings: dict) -> gemini.TranscriptionResult:
         return {name: source[name] for name in names if (source or {}).get(name) is not None}
 
     response = pick(answer, "modelVersion")
-    response["promptFeedback"] = pick(answer.get("promptFeedback"), "blockReason")
+    response["promptFeedback"] = pick(answer.get("promptFeedback"), "blockReason", "blockReasonMessage")
     response["usageMetadata"] = pick(
         answer.get("usageMetadata"), "promptTokenCount", "candidatesTokenCount",
         "thoughtsTokenCount", "cachedContentTokenCount", "totalTokenCount")
     response["candidates"] = [
-        {**pick(candidate, "finishReason"),
+        {**pick(candidate, "finishReason", "finishMessage"),
          "content": {"parts": [pick(part, "text", "thought")
                                for part in (candidate.get("content") or {}).get("parts") or []]}}
         for candidate in answer.get("candidates") or []]
@@ -337,15 +357,17 @@ def _write_requests(batch: dict, settings: dict, path: Path, google, files: list
             except Exception as error:
                 jobs._fail(job, error)
                 continue
+            example_uris = []
             for example in request["examples"]:
-                if example.image_jpeg not in uris:
+                digest = hashlib.sha256(example.image_jpeg).digest()
+                if digest not in uris:
                     image = path.with_suffix(".jpg")
                     image.write_bytes(example.image_jpeg)
-                    name, uris[example.image_jpeg] = google.upload(image, "image/jpeg")
+                    name, uris[digest] = google.upload(image, "image/jpeg")
                     files.append(name)
                     image.unlink()
-            line = {"key": str(job["id"]), "request": request_json(
-                request, [uris[example.image_jpeg] for example in request["examples"]])}
+                example_uris.append(uris[digest])
+            line = {"key": str(job["id"]), "request": request_json(request, example_uris)}
             output.write(json.dumps(line) + "\n")
             with db.tx() as conn:
                 conn.execute("UPDATE jobs SET facts = ? WHERE id = ?", (db.dumps(facts), job["id"]))
@@ -474,7 +496,8 @@ def _expect(batch_id: int) -> None:
 
 def _look_up(batch) -> None:
     """Find out whether a batch was started when no clear answer came back."""
-    name = _google().find(batch["token"])
+    since = datetime.fromisoformat(batch["created_at"]) if batch["created_at"] else None
+    name = _google().find(batch["token"], since=since)
     if name:
         with db.tx() as conn:
             conn.execute("UPDATE batches SET status = 'waiting', name = ? WHERE id = ?", (name, batch["id"]))

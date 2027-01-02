@@ -460,6 +460,7 @@ async def _lifespan(app: FastAPI):
     await jobs.runner.start()
     yield
     await jobs.runner.stop()
+    await gemini.aclose()
     db.checkpoint()
 
 

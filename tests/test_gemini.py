@@ -184,13 +184,16 @@ def test_success(stub):
 @pytest.mark.parametrize("response, expected", [
     (answer(finish="MAX_TOKENS"), "Maximum output tokens"),
     (answer(finish="SAFETY"), "SAFETY"),
+    (answer(finish="IMAGE_SAFETY"), "content filters"),
     (answer(finish="RECITATION"), "RECITATION"),
     (answer(finish="OTHER"), "OTHER"),
     (answer(text=" \n"), "empty"),
     (types.GenerateContentResponse(candidates=[]), "no answer"),
     (types.GenerateContentResponse(candidates=[types.Candidate(finish_reason="STOP")]), "empty"),
+    (types.GenerateContentResponse(candidates=[types.Candidate(
+        finish_reason="OTHER", finish_message=f"bad {KEY}")]), "[API key]"),
     (types.GenerateContentResponse(prompt_feedback=types.GenerateContentResponsePromptFeedback(
-        block_reason="PROHIBITED_CONTENT")), "PROHIBITED_CONTENT"),
+        block_reason="PROHIBITED_CONTENT", block_reason_message="blocked note")), "blocked note"),
 ])
 def test_unusable_answers(stub, response, expected):
     stub.outcomes = [response]
@@ -229,13 +232,20 @@ def test_no_retries(stub):
 
 
 def test_suggested_delay_is_honoured(stub):
+    from datetime import datetime, timedelta, timezone
+    from email.utils import format_datetime
+
     delay = [{"@type": "type.googleapis.com/google.rpc.RetryInfo", "retryDelay": "34.5s"}]
     from_header = api_error(429)
     from_header.response = httpx.Response(429, headers={"Retry-After": "20"})
-    stub.outcomes = [api_error(429, details=delay), from_header, answer()]
+    from_date = api_error(429)
+    future = datetime.now(timezone.utc) + timedelta(seconds=15)
+    from_date.response = httpx.Response(429, headers={"Retry-After": format_datetime(future, usegmt=True)})
+    stub.outcomes = [api_error(429, details=delay), from_header, from_date, answer()]
     run()
     assert 34.5 <= stub.sleeps[0] <= 35.5
     assert 20 <= stub.sleeps[1] <= 21
+    assert 12 <= stub.sleeps[2] <= 17
 
 
 def test_very_long_suggested_delay_gives_up(stub):
@@ -294,7 +304,9 @@ def test_unexpected_exception(stub):
 
 @pytest.mark.parametrize("error, account", [
     (api_error(429), True), (api_error(401), True), (api_error(402), True), (api_error(403), True),
-    (api_error(400, "API key not valid."), True), (httpx.ConnectError("x"), True),
+    (api_error(400, "API key not valid."), True),
+    (api_error(400, "User location is not supported", status="FAILED_PRECONDITION"), True),
+    (httpx.ConnectError("x"), True),
     (httpx.ConnectTimeout("x"), True), (api_error(400), False), (api_error(404), False),
     (api_error(503), False), (httpx.ReadTimeout("x"), False), (httpx.ReadError("x"), False),
 ], ids=repr)
@@ -425,3 +437,24 @@ def test_client_is_reused_until_the_key_changes(stub):
     run()
     assert [c["http_options"].timeout for c in stub.clients] == [60_000] * 3
     assert set(stub.clients[2]) == {"http_options"}
+
+
+def test_beta_api_version_is_normalized(stub):
+    os.environ["GOOGLE_GENAI_API_VERSION"] = " beta "
+    stub.outcomes = [answer()]
+    run()
+    assert stub.clients[0]["http_options"].api_version == "v1beta"
+
+
+def test_aclose_closes_sync_and_async_clients(monkeypatch):
+    closed = []
+
+    async def aclose():
+        closed.append("aio")
+
+    monkeypatch.setattr(gemini, "_client", SimpleNamespace(
+        aio=SimpleNamespace(aclose=aclose), close=lambda: closed.append("sync")))
+    monkeypatch.setattr(gemini, "_client_key", ("k",))
+    asyncio.run(gemini.aclose())
+    assert closed == ["aio", "sync"]
+    assert gemini._client is None and gemini._client_key is None

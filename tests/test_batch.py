@@ -574,3 +574,71 @@ def test_image_is_sent_unchanged():
                                   "settings": db.defaults.DEFAULT_SETTINGS}, [])
     data = request["contents"][0]["parts"][0]["inlineData"]["data"]
     assert base64.b64decode(data, validate=True) == image
+
+
+def test_request_json_omits_empty_generation_config_and_validates_resolution():
+    empty_settings = {**db.defaults.DEFAULT_SETTINGS, "thinking_level": "",
+                      "temperature": None, "max_output_tokens": None,
+                      "media_resolution": "", "example_media_resolution": ""}
+    request = batch.request_json({"system_prompt": "", "image_jpeg": b"img",
+                                  "examples": [gemini.Example(b"ex", "text")],
+                                  "settings": empty_settings}, ["https://example.invalid/files/1"])
+    assert "generationConfig" not in request
+    assert "systemInstruction" not in request
+    assert "mediaResolution" not in request["contents"][0]["parts"][0]
+    assert "mediaResolution" not in request["contents"][2]["parts"][0]
+
+    with pytest.raises(gemini.GeminiError, match="Image resolution"):
+        batch.request_json({"system_prompt": "", "image_jpeg": b"img", "examples": [],
+                            "settings": {**empty_settings, "media_resolution": "huge"}}, [])
+
+
+def test_fake_google_download_handles_missing_system_instruction(pages, remote):
+    file_name, _ = remote.upload(_write_jsonl(), "application/jsonl")
+    batch_name = remote.create("gemini-3.1-flash-lite", file_name, "htr-empty")
+    lines = remote.download(batch_name).decode().splitlines()
+    assert len(lines) == 1 and "response" in json.loads(lines[0])
+
+
+def _write_jsonl():
+    path = config.data_dir() / "no-sys.jsonl"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    req = batch.request_json({"system_prompt": "", "image_jpeg": b"img", "examples": [],
+                              "settings": db.defaults.DEFAULT_SETTINGS}, [])
+    path.write_text(json.dumps({"key": "1", "request": req}) + "\n")
+    return path
+
+
+def test_find_stops_at_cutoff_and_cap(monkeypatch):
+    from datetime import datetime, timedelta, timezone
+    from types import SimpleNamespace
+
+    now = datetime(2027, 1, 1, 12, 0, tzinfo=timezone.utc)
+    yielded = []
+
+    def pager(**kwargs):
+        for hours in (0, 0.5, 2, 3, 4):
+            item = SimpleNamespace(display_name=f"other-{hours}", name=f"batches/{hours}",
+                                   create_time=now - timedelta(hours=hours))
+            yielded.append(hours)
+            yield item
+
+    monkeypatch.setattr(gemini, "_get_client", lambda: SimpleNamespace(
+        batches=SimpleNamespace(list=pager)))
+    assert batch.Google().find("missing", since=now) is None
+    assert yielded == [0, 0.5, 2]
+
+    yielded.clear()
+    monkeypatch.setattr(batch, "MAX_LOOKUP_BATCHES", 2)
+    assert batch.Google().find("missing") is None
+    assert yielded == [0, 0.5]
+
+
+def test_read_answer_forwards_messages_and_529_is_unclear():
+    assert 529 in batch._UNCLEAR_CODES
+    with pytest.raises(gemini.GeminiError, match="filter detail"):
+        batch.read_answer({"promptFeedback": {"blockReason": "SAFETY", "blockReasonMessage": "filter detail"}},
+                          db.defaults.DEFAULT_SETTINGS)
+    with pytest.raises(gemini.GeminiError, match="stop detail"):
+        batch.read_answer({"candidates": [{"finishReason": "OTHER", "finishMessage": "stop detail"}]},
+                          db.defaults.DEFAULT_SETTINGS)

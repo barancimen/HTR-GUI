@@ -13,6 +13,8 @@ import socket
 import ssl
 import threading
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 
 import httpx
 from dotenv import dotenv_values
@@ -190,7 +192,8 @@ def _get_client():
             else:
                 # Google documents the media resolution of a single image for
                 # v1beta, but the SDK calls v1 unless told otherwise.
-                version = os.environ.get("GOOGLE_GENAI_API_VERSION") or "v1beta"
+                env_version = os.environ.get("GOOGLE_GENAI_API_VERSION", "").strip()
+                version = "v1beta" if not env_version or env_version == "beta" else env_version
                 # The SDK would prefer GOOGLE_API_KEY. Passing the key makes the
                 # one saved in the app win.
                 _client = genai.Client(
@@ -200,15 +203,32 @@ def _get_client():
         return _client
 
 
+async def aclose() -> None:
+    """Close the shared client's HTTP pools on shutdown."""
+    global _client, _client_key
+    with _lock:
+        client, _client, _client_key = _client, None, None
+    if client is None:
+        return
+    if hasattr(client, "aio") and hasattr(client.aio, "aclose"):
+        await client.aio.aclose()
+    if hasattr(client, "close"):
+        client.close()
+
+
 # --- The request ------------------------------------------------------------
 
-def _image_part(image_jpeg: bytes, settings: dict, setting: str) -> types.Part:
+def _resolution(settings: dict, setting: str) -> types.PartMediaResolutionLevel | None:
     value = settings.get(setting) or ""
     if value and value not in _RESOLUTIONS:
         raise GeminiError(f'The setting "{_LABELS[setting]}" has the unknown value '
                           f'"{value}". Choose another value in the settings.')
+    return _RESOLUTIONS.get(value)
+
+
+def _image_part(image_jpeg: bytes, settings: dict, setting: str) -> types.Part:
     return types.Part.from_bytes(data=image_jpeg, mime_type="image/jpeg",
-                                 media_resolution=_RESOLUTIONS.get(value))
+                                 media_resolution=_resolution(settings, setting))
 
 
 def build_contents(image_jpeg: bytes, examples: list[Example], settings: dict) -> list:
@@ -282,29 +302,37 @@ async def transcribe(*, system_prompt: str, image_jpeg: bytes,
         attempt += 1
 
 
+def _detail(message: str | None) -> str:
+    text = _redact(str(message)).strip() if message else ""
+    return f" Google's message: {text}" if text else ""
+
+
 def _read_response(response, settings: dict) -> TranscriptionResult:
     feedback = response.prompt_feedback
     if feedback and feedback.block_reason:
         raise GeminiError(f"Gemini refused to process this page ({_name(feedback.block_reason)}). "
-                          "The page, an example page or the prompt set off one of its filters.")
+                          "The page, an example page or the prompt set off one of its filters."
+                          + _detail(getattr(feedback, "block_reason_message", None)))
     if not response.candidates:
         raise GeminiError("Gemini returned no answer for this page. Try again.")
 
     candidate = response.candidates[0]
     reason = _name(candidate.finish_reason) if candidate.finish_reason else "STOP"
+    detail = _detail(getattr(candidate, "finish_message", None))
     if reason == "MAX_TOKENS":
         raise GeminiError(
             "The transcription was cut off because it reached the output limit (MAX_TOKENS). "
             f'Raise the setting "{_LABELS["max_output_tokens"]}" or lower '
-            f'"{_LABELS["thinking_level"]}", because thinking counts towards the limit.')
+            f'"{_LABELS["thinking_level"]}", because thinking counts towards the limit.{detail}')
     if reason == "RECITATION":
         raise GeminiError("Gemini stopped because the text resembles published material "
-                          "(RECITATION). Try again, or transcribe this page by hand.")
-    if reason in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "MODEL_ARMOR"):
+                          f"(RECITATION). Try again, or transcribe this page by hand.{detail}")
+    if reason in ("SAFETY", "PROHIBITED_CONTENT", "BLOCKLIST", "SPII", "MODEL_ARMOR",
+                  "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT"):
         raise GeminiError(f"Gemini stopped because one of its content filters was set off ({reason}). "
-                          "Try again, or transcribe this page by hand.")
+                          f"Try again, or transcribe this page by hand.{detail}")
     if reason not in ("STOP", "FINISH_REASON_UNSPECIFIED"):
-        raise GeminiError(f"Gemini stopped before it finished the page ({reason}). Try again.")
+        raise GeminiError(f"Gemini stopped before it finished the page ({reason}). Try again.{detail}")
 
     parts = (candidate.content.parts if candidate.content else None) or []
     text = "".join(p.text for p in parts if p.text and not p.thought)
@@ -354,9 +382,19 @@ def _suggested_delay(exc: Exception) -> float | None:
     if headers is not None:
         values.append(headers.get("retry-after"))
     for value in values:
-        match = re.fullmatch(r"(\d+(?:\.\d+)?)s?", str(value).strip())
+        if value is None:
+            continue
+        text = str(value).strip()
+        match = re.fullmatch(r"(\d+(?:\.\d+)?)s?", text)
         if match:
             return float(match[1])
+        try:
+            when = parsedate_to_datetime(text)
+        except (TypeError, ValueError):
+            continue
+        if when.tzinfo is None:
+            when = when.replace(tzinfo=timezone.utc)
+        return max(0.0, (when - datetime.now(timezone.utc)).total_seconds())
     return None
 
 
@@ -447,6 +485,8 @@ def _explain_api_error(exc: errors.APIError, settings: dict, example_count: int,
                         "this model does not accept. Try changing these one at a time: "
                         + ", ".join(_setting(k, settings) for k in keys) + ".")
             return GeminiError(f"Google rejected the request.{said}{hint}")
+        if exc.status == "FAILED_PRECONDITION":
+            return GeminiError(f"Google rejected the request (error {code}).{said}", account=True)
     return GeminiError(f"Google rejected the request (error {code}).{said}")
 
 
