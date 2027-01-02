@@ -50,6 +50,8 @@ def _end_pause() -> None:
 
 def key_changed() -> None:
     """Try at once whether the new key works."""
+    from . import batch  # which needs this module
+    batch.key_changed()
     _pause.update(until=0.0, seconds=0)
     runner.wake()
 
@@ -140,10 +142,10 @@ def _claim(running: int) -> dict | None:
         return dict(row)
 
 
-def _prepare(page_id: int) -> tuple[dict, dict]:
+def _prepare(page_id: int, settings: dict | None = None) -> tuple[dict, dict]:
     """Returns the arguments for gemini.transcribe and the facts to store with
     the version."""
-    settings = db.get_settings()
+    settings = settings or db.get_settings()
     page = services.get_page(page_id)
     prompt = db.active_prompt()
     image, params = _render(page, settings)

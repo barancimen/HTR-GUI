@@ -159,19 +159,48 @@ def test_unclear_answer_never_sends_twice(pages, remote):
     assert len(remote.created) == 1
 
 
-def test_batch_that_never_started_is_sent_again(pages, remote):
+def test_batch_that_never_started_is_sent_again(pages, remote, monkeypatch):
     remote.create_error = api_error(503)
     jobs.enqueue(pages[:1], batch=True)
     batch._work()
     remote.create_error = None
     batch._work()
     assert (batch_rows()[0]["status"], remote.created) == ("sending", [])
+    monkeypatch.setattr(batch, "POLL_SECONDS", 0)
+    for _ in range(3):
+        batch._work()
+    assert remote.created == []  # three times in vain, but too soon
     with db.tx() as conn:
         conn.execute("UPDATE batches SET sent_at = '2020-01-01T00:00:00Z'")
     batch._work()
     assert len(remote.created) == 1
     batch._work()
     assert statuses() == ["done"]
+
+
+def test_one_look_is_not_enough_to_send_again(pages, remote):
+    remote.create_error = api_error(504)
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+    remote.create_error = None
+    with db.tx() as conn:
+        conn.execute("UPDATE batches SET sent_at = '2020-01-01T00:00:00Z'")
+    for _ in range(5):  # all at the same moment, so they count as one
+        batch._work()
+    assert (batch_rows()[0]["status"], remote.created) == ("sending", [])
+    batch.recover()  # a restart begins to count again
+    assert batch._age(batch_rows()[0]["sent_at"]) < 60
+
+
+def test_time_for_looking_starts_with_the_unclear_answer(pages, remote, monkeypatch):
+    def create(*args):
+        with db.tx() as conn:
+            conn.execute("UPDATE batches SET sent_at = '2020-01-01T00:00:00Z'")  # it took very long
+        raise TimeoutError
+    monkeypatch.setattr(remote, "create", create)
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+    assert batch._age(batch_rows()[0]["sent_at"]) < 60
 
 
 def test_limit_keeps_the_pages_waiting(pages, remote):
@@ -185,16 +214,110 @@ def test_limit_keeps_the_pages_waiting(pages, remote):
     assert remote.created == []  # not before the pause is over
     batch._hold["until"] = 0
     batch._work()
-    assert len(remote.created) == 1
+    assert len(remote.created) == 2  # one page, and the other one after that
     assert batch.summary()["batch_note"] is None
 
 
+def batch_sizes():
+    return [row["n"] for row in db.all_rows("SELECT COUNT(*) AS n FROM jobs WHERE batch_id IS NOT NULL "
+                                            "GROUP BY batch_id ORDER BY batch_id")]
+
+
+def test_smaller_batches_are_tried_until_one_fits(pages, remote, monkeypatch):
+    jobs.enqueue(pages, batch=True)
+    remote.create_error = api_error(429)
+    sizes = []
+    real = batch._collect
+
+    def collect(model):
+        found = real(model)
+        sizes.append(len(found["jobs"]) if found else 0)
+        return found
+    monkeypatch.setattr(batch, "_collect", collect)
+    for _ in range(4):
+        batch._hold["until"] = 0
+        batch._work()
+    assert sizes == [6, 3, 1, 1]
+    remote.create_error = None
+    batch._hold["until"] = 0
+    batch._work()
+    assert batch_sizes() == [1, 2, 3]
+
+
+def test_full_queue_at_google_waits_for_an_open_batch(pages, remote):
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+    remote.fixed_state = ("RUNNING", None, None)
+    remote.create_error = api_error(429)
+    jobs.enqueue(pages[1:5], batch=True)
+    batch._work()
+    uploads = len(remote.uploads)
+    remote.create_error = None
+    batch._work()
+    assert len(remote.uploads) == uploads  # nothing is prepared in vain
+    assert "no more batches for now" in batch.summary()["batch_note"]
+    remote.fixed_state = None
+    batch._work()
+    assert batch_sizes() == [1, 4]  # as many pages as before
+
+
+@pytest.mark.parametrize("error", [api_error(401), api_error(402), api_error(403, "billing")], ids=repr)
+def test_rejected_account_keeps_the_pages_waiting(pages, remote, error):
+    remote.create_error = error
+    jobs.enqueue(pages[:2], batch=True)
+    batch._work()
+    assert (statuses(), batch_rows()) == (["queued"] * 2, [])
+    assert "tried again later" in batch.summary()["batch_note"]
+    remote.create_error = None
+    jobs.key_changed()
+    batch._work()
+    assert statuses() == ["running"] * 2
+
+
+def test_everything_waits_for_a_key(pages, remote, folders, monkeypatch):
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+    jobs.enqueue(pages[1:2], batch=True)
+    monkeypatch.delenv("HTR_FAKE_MODEL")
+    batch._work()
+    assert (statuses(), len(remote.created)) == (["running", "queued"], 1)
+    assert batch_rows()[0]["error"] is None
+    assert "no Gemini API key" in batch.summary()["batch_note"]
+    folders["env"].write_text("GEMINI_API_KEY=made-up\n")
+    assert batch.summary()["batch_note"] is None
+    folders["env"].unlink()
+    gemini.credential_status()  # takes the key out of the environment again
+
+
+def test_settings_are_read_once_for_a_batch(pages, remote, monkeypatch):
+    real = jobs._prepare
+
+    def prepare(*args):
+        answer = real(*args)
+        db.save_settings({"model": "other-model"})
+        return answer
+    monkeypatch.setattr(jobs, "_prepare", prepare)
+    first = db.get_settings()["model"]
+    jobs.enqueue(pages[:2], batch=True)
+    batch._work()
+    assert [json.loads(row["facts"])["params"]["settings"]["model"] for row in job_rows()] == [first] * 2
+    assert batch_rows()[0]["model"] == first
+
+
+def test_open_batches_are_checked_while_many_are_sent(pages, remote, monkeypatch):
+    monkeypatch.setattr(batch, "MAX_PAGES", 2)
+    monkeypatch.setattr(batch, "POLL_SECONDS", 0)
+    jobs.enqueue(pages, batch=True)
+    batch._work()
+    assert statuses() == ["done"] * 6
+
+
 def test_refused_batch_fails_its_pages(pages, remote):
-    remote.create_error = api_error(403, "billing")
+    remote.create_error = api_error(400, "odd file")
     jobs.enqueue(pages[:2], batch=True)
     batch._work()
     assert statuses() == ["error"] * 2
-    assert "billing" in job_rows()[0]["error"]
+    assert "odd file" in job_rows()[0]["error"]
     remote.create_error = None
     assert jobs.retry_errors() == 2
     assert [row["batch"] for row in job_rows()] == [1, 1]
@@ -389,7 +512,7 @@ def test_cancelling(pages, remote):
 
 def test_cancelling_at_the_moment_of_sending(pages, remote, monkeypatch):
     jobs.enqueue(pages[:1], batch=True)
-    batch_id = batch._collect()["id"]
+    batch_id = batch._collect("gemini-x")["id"]
     real = batch._close
 
     def close(*args, **kwargs):  # the sending thread gets there first

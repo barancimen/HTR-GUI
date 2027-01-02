@@ -37,7 +37,8 @@ MAX_PAGES = 200            # in one batch, so that the first answers come early
 MAX_BYTES = 1_000_000_000  # Google accepts files of up to 2 GB
 POLL_SECONDS = 60
 HOLD_SECONDS = 600         # before trying again after Google's limit was reached
-LOOKUP_SECONDS = 600       # a batch not listed at Google after this was never started
+LOOKUP_SECONDS = 600       # a batch not listed at Google after this was never started,
+LOOKUPS = 3                # if it was looked for this many times, POLL_SECONDS apart
 GIVE_UP_HOURS = 6          # of answers such as "not found" for a batch that was started
 CALL_TIMEOUT_MS = 60_000    # for short requests
 CREATE_TIMEOUT_MS = 120_000
@@ -47,7 +48,11 @@ STOP_SECONDS = 3            # to wait for a request that is under way when the a
 OPEN = ("preparing", "sending", "waiting", "cancelling")
 _UNCLEAR_CODES = {408, 500, 502, 503, 504}
 
-_hold = {"until": 0.0, "note": None}
+# Why no batch is sent now. open: the batches that were open when Google had no
+# room, until one of them ends. pages: the size of the next batch while smaller
+# ones are tried.
+_hold = {"until": 0.0, "note": None, "open": set(), "pages": None}
+_lookups: dict[int, tuple[int, float]] = {}  # by batch: how often and when it was looked for
 _refused_since: dict[int, float] = {}  # batches that Google does not have, by id
 _stopping = threading.Event()
 _wake = threading.Event()
@@ -272,17 +277,17 @@ def _folder() -> Path:
     return folder
 
 
-def _collect() -> dict | None:
+def _collect(model: str) -> dict | None:
     """Make a batch of the next waiting batch jobs."""
     with db.tx() as conn:
         rows = conn.execute("SELECT id, page_id FROM jobs WHERE status = 'queued' AND batch = 1 "
-                            "ORDER BY priority DESC, id LIMIT ?", (MAX_PAGES,)).fetchall()
+                            "ORDER BY priority DESC, id LIMIT ?", (_hold["pages"] or MAX_PAGES,)).fetchall()
         if not rows:
             return None
         token, now = "htr-" + secrets.token_hex(8), db.now()
         batch_id = conn.execute("INSERT INTO batches (token, status, model, created_at) "
                                 "VALUES (?, 'preparing', ?, ?)",
-                                (token, db.get_settings()["model"], now)).lastrowid
+                                (token, model, now)).lastrowid
         conn.executemany("UPDATE jobs SET status = 'running', batch_id = ?, started_at = ? WHERE id = ?",
                          [(batch_id, now, row["id"]) for row in rows])
         return {"id": batch_id, "token": token, "jobs": [dict(row) for row in rows]}
@@ -317,7 +322,7 @@ def _status(batch_id: int) -> str | None:
     return row and row["status"]
 
 
-def _write_requests(batch: dict, path: Path, google, files: list[str]) -> int:
+def _write_requests(batch: dict, settings: dict, path: Path, google, files: list[str]) -> int:
     """Write one line per page. Returns the number of pages in the file."""
     uris: dict[bytes, str] = {}
     written = 0
@@ -328,7 +333,7 @@ def _write_requests(batch: dict, path: Path, google, files: list[str]) -> int:
             if output.tell() > MAX_BYTES:
                 break
             try:
-                request, facts = jobs._prepare(job["page_id"])
+                request, facts = jobs._prepare(job["page_id"], settings)
             except Exception as error:
                 jobs._fail(job, error)
                 continue
@@ -352,24 +357,49 @@ def _write_requests(batch: dict, path: Path, google, files: list[str]) -> int:
     return written
 
 
-def _wait_and_retry(note: str) -> None:
-    _hold.update(until=time.monotonic() + HOLD_SECONDS, note=note)
+def _open_batches() -> set[int]:
+    return {row["id"] for row in db.all_rows(f"SELECT id FROM batches WHERE status IN {OPEN}")}
+
+
+def _wait_and_retry(error: gemini.GeminiError, full: bool, refused: bool, pages: int) -> None:
+    """full: Google has no room. refused: the batch was uploaded in vain."""
+    if full:
+        _hold["note"] = ("Google accepts no more batches for now. The waiting pages are sent when "
+                         f"there is room again. {error}")
+        _hold["open"] = _open_batches()
+        if _hold["open"]:
+            return
+    else:
+        _hold["note"] = f"The next batch could not be sent and is tried again later. {error}"
+    if full or refused:
+        _hold["pages"] = max(1, pages // 2)
+    _hold["until"] = time.monotonic() + HOLD_SECONDS
+
+
+def key_changed() -> None:
+    """Try at once whether the new key works."""
+    _hold.update(until=0.0, open=set())
 
 
 def _send_next() -> bool:
     """Send one batch. Returns whether to go on with the next one."""
     if time.monotonic() < _hold["until"]:
         return False
-    batch = _collect()
+    if _hold["open"]:
+        if _hold["open"] <= _open_batches():
+            return False
+        _hold["open"] = set()
+    # Read once, so that all pages are sent with the settings noted for them.
+    settings = db.get_settings()
+    batch = _collect(settings["model"])
     if batch is None:
         _hold["note"] = None
         return False
     google, files = _google(), []
     path = _folder() / f"{batch['token']}.jsonl"
-    settings = db.get_settings()
     asked = keep_files = False
     try:
-        written = _write_requests(batch, path, google, files)
+        written = _write_requests(batch, settings, path, google, files)
         if _stopping.is_set():
             _put_back(batch["id"])
             return False
@@ -391,25 +421,24 @@ def _send_next() -> bool:
             conn.execute("UPDATE batches SET status = 'waiting', name = ? WHERE id = ?",
                          (remote, batch["id"]))
         _hold["note"] = None
+        if _hold["pages"]:
+            _hold["pages"] = _hold["pages"] * 2 if _hold["pages"] * 2 < MAX_PAGES else None
         return True
     except Exception as exc:
         code = exc.code if isinstance(exc, errors.APIError) else None
-        if asked and (code is None or code in _UNCLEAR_CODES):
+        if asked and not isinstance(exc, gemini.GeminiError) and (code is None or code in _UNCLEAR_CODES):
             # Google may have started it. _look_up() finds out.
             keep_files = True
+            _expect(batch["id"])
             log.warning("It is not clear whether batch %s was started", batch["token"])
             return False
         error = _explain(exc, settings["model"])
         if not isinstance(exc, (errors.APIError, gemini.GeminiError, *gemini._CONNECTION_ERRORS,
                                 *gemini._TIMEOUT_ERRORS)):
             log.exception("Batch %s could not be sent", batch["token"])
-        if code == 429:
+        if error.retryable or error.account:
             _put_back(batch["id"])
-            _wait_and_retry("Google accepts no more batches for now. The waiting pages are sent when "
-                            f"there is room again. {error}")
-        elif error.retryable:
-            _put_back(batch["id"])
-            _wait_and_retry(f"The next batch could not be sent and is tried again later. {error}")
+            _wait_and_retry(error, full=code == 429, refused=asked and error.account, pages=len(batch["jobs"]))
         else:
             _close(batch["id"], "error", str(error))
         return False
@@ -436,13 +465,25 @@ def _age(moment: str) -> float:
     return (datetime.now(timezone.utc) - datetime.fromisoformat(moment)).total_seconds()
 
 
+def _expect(batch_id: int) -> None:
+    """From now on, the batch should show up at Google if it was started."""
+    _lookups.pop(batch_id, None)
+    with db.tx() as conn:
+        conn.execute("UPDATE batches SET sent_at = ? WHERE id = ?", (db.now(), batch_id))
+
+
 def _look_up(batch) -> None:
     """Find out whether a batch was started when no clear answer came back."""
     name = _google().find(batch["token"])
     if name:
         with db.tx() as conn:
             conn.execute("UPDATE batches SET status = 'waiting', name = ? WHERE id = ?", (name, batch["id"]))
-    elif _age(batch["sent_at"]) > LOOKUP_SECONDS:
+        return
+    count, last = _lookups.get(batch["id"], (0, float("-inf")))
+    if time.monotonic() - last >= POLL_SECONDS:
+        count += 1
+        _lookups[batch["id"]] = count, time.monotonic()
+    if count >= LOOKUPS and _age(batch["sent_at"]) > LOOKUP_SECONDS:
         _put_back(batch["id"])
         _delete_files(_google(), db.loads(batch["files"], []))
 
@@ -560,24 +601,34 @@ def summary() -> dict:
         f"LEFT JOIN jobs j ON j.batch_id = b.id WHERE b.status IN {OPEN} "
         "GROUP BY b.id ORDER BY b.id")
     waiting = db.one_row("SELECT COUNT(*) AS n FROM jobs WHERE status = 'queued' AND batch = 1")["n"]
-    return {"batches": [dict(row) for row in rows], "batch_note": _hold["note"] if waiting else None}
+    note = _hold["note"] if waiting else None
+    if (waiting or rows) and not gemini.credential_status()["configured"]:
+        note = "The batches are waiting, because no Gemini API key is set. Add one on the settings page."
+    return {"batches": [dict(row) for row in rows], "batch_note": note}
 
 
 def recover() -> None:
     """After a start: a batch that was not sent yet is made again."""
     _stopping.clear()
     _refused_since.clear()
-    _hold.update(until=0.0, note=None)
+    _hold.update(until=0.0, note=None, open=set(), pages=None)
     for row in db.all_rows("SELECT id FROM batches WHERE status = 'preparing'"):
         _put_back(row["id"])
+    for row in db.all_rows("SELECT id FROM batches WHERE status = 'sending'"):
+        _expect(row["id"])
     for path in _folder().iterdir():
         path.unlink()
 
 
 def _work() -> None:
+    if not gemini.credential_status()["configured"]:
+        return
     _follow()
+    followed = time.monotonic()
     while not _stopping.is_set() and _send_next():
-        pass
+        if time.monotonic() - followed >= POLL_SECONDS:
+            _follow()
+            followed = time.monotonic()
 
 
 def _run() -> None:
