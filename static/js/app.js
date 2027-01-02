@@ -13,6 +13,7 @@
 import { get } from './api.js';
 import { clear, h, toast } from './dom.js';
 import { keepSelectWidths } from './select-width.js';
+import { setUpThemeButton } from './theme.js';
 
 const routes = [
   { pattern: /^\/$/, name: 'documents', module: './views/library.js' },
@@ -28,6 +29,7 @@ const routes = [
 
 const main = document.getElementById('app-main');
 keepSelectWidths(main);
+setUpThemeButton(document.getElementById('theme-button'));
 let unmount = null;
 let navigation = 0;
 

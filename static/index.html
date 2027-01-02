@@ -6,6 +6,9 @@
   <title>Handwriting transcription</title>
   <link rel="icon" href="data:,">
   <link rel="stylesheet" href="/static/css/app.css">
+  <script>
+    try { document.documentElement.style.colorScheme = localStorage.getItem('htr.theme') || ''; } catch (error) { /* storage is blocked */ }
+  </script>
 </head>
 <body>
   <header id="app-header">
@@ -17,6 +20,7 @@
       <a href="#/settings" data-route="settings">Settings</a>
       <a href="#/jobs" data-route="jobs" id="nav-jobs">Queue</a>
     </nav>
+    <button type="button" id="theme-button"></button>
     <div id="app-messages" role="status" aria-live="polite"></div>
   </header>
   <main id="app-main"></main>

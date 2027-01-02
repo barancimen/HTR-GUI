@@ -36,6 +36,13 @@ pre, code { white-space: pre-wrap; font-size: .85em; }
 #app-nav a, .totals dt, thead th, legend { font-variant-caps: small-caps; letter-spacing: .055em; }
 #app-nav a:hover { border-color: var(--edge); }
 #app-nav .active { font-weight: bold; border-color: var(--ink); }
+#app-nav { padding-right: 28px; }
+#theme-button { position: absolute; top: 5px; right: var(--gutter); display: grid; place-items: center; width: 20px; height: 20px; padding: 0; border: none; background: none; }
+#theme-button::before {
+  content: ''; width: 12px; height: 12px; border: 1px solid var(--ink); border-radius: 50%;
+  background: linear-gradient(90deg, var(--ink) 50%, transparent 50%);
+}
+#theme-button:hover { background: var(--wash); }
 #app-main { padding-block: 10px 2rem; }
 #app-messages { position: fixed; bottom: 16px; right: var(--gutter); width: min(420px,94vw); max-height: 45dvh; overflow: auto; }
 .message, .credential-notice, .image-settings-notice, .missing-notice, .empty, .no-versions {

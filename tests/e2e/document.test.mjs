@@ -109,3 +109,18 @@ test('every view has the same menu, margins and text size', async () => {
     ['/#/settings', '.field'], ['/#/prompt', 'textarea'],
   ]) assert.deepEqual(await layout(address, ready), expected, address);
 });
+
+test('the button in the corner switches between light and dark, and the choice is kept', async () => {
+  const paper = () => page.evaluate(() => getComputedStyle(document.documentElement).backgroundColor);
+  const button = page.locator('#theme-button');
+  const light = await paper();
+  await button.click();
+  const dark = await paper();
+  assert.notEqual(dark, light);
+  await page.reload();
+  await page.locator('#theme-button[title="Switch to light mode"]').waitFor();
+  assert.equal(await paper(), dark);
+  await button.click();
+  assert.equal(await paper(), light);
+  assert.deepEqual(page.problems, []);
+});
