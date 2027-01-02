@@ -3,6 +3,8 @@
 Jobs are rows in the database. One dispatcher task, started with the app,
 picks them up and runs each in its own asyncio task. Database and image work
 happens in threads, so the event loop stays free.
+
+Jobs with batch = 1 are sent through the Batch API instead, by batch.py.
 """
 
 import asyncio
@@ -24,7 +26,7 @@ _MODEL_SETTINGS = ("model", "thinking_level", "media_resolution", "example_media
 
 # --- Changing the queue (called from any thread) ----------------------------
 
-def enqueue(page_ids: list[int], priority: int = 0) -> list[int]:
+def enqueue(page_ids: list[int], priority: int = 0, batch: bool = False) -> list[int]:
     """Add a job for every page that has none waiting or running."""
     job_ids = []
     with db.tx() as conn:
@@ -34,11 +36,12 @@ def enqueue(page_ids: list[int], priority: int = 0) -> list[int]:
         for page_id in dict.fromkeys(page_ids):
             if page_id not in active:
                 job_ids.append(conn.execute(
-                    "INSERT INTO jobs (page_id, status, priority, created_at) "
-                    "VALUES (?, 'queued', ?, ?)", (page_id, priority, created)).lastrowid)
+                    "INSERT INTO jobs (page_id, status, priority, created_at, batch) "
+                    "VALUES (?, 'queued', ?, ?, ?)", (page_id, priority, created, int(batch))).lastrowid)
             elif priority:
-                # The page is already waiting: let it move up instead.
-                conn.execute("UPDATE jobs SET priority = MAX(priority, ?) "
+                # The page is already waiting: let it move up instead, and not
+                # wait for a batch.
+                conn.execute("UPDATE jobs SET priority = MAX(priority, ?), batch = 0 "
                              "WHERE page_id = ? AND status = 'queued'", (priority, page_id))
     runner.wake()
     return job_ids
@@ -53,11 +56,12 @@ def cancel_queued() -> int:
 def retry_errors() -> int:
     """Queue every page again whose latest job failed. Old errors are removed."""
     with db.tx() as conn:
-        page_ids = [row["page_id"] for row in conn.execute(
-            "SELECT page_id FROM jobs WHERE id IN (SELECT MAX(id) FROM jobs GROUP BY page_id) "
+        rows = [(row["page_id"], row["batch"]) for row in conn.execute(
+            "SELECT page_id, batch FROM jobs WHERE id IN (SELECT MAX(id) FROM jobs GROUP BY page_id) "
             "AND status = 'error' ORDER BY id")]
         conn.execute("DELETE FROM jobs WHERE status = 'error'")
-        return len(enqueue(page_ids))
+        return sum(len(enqueue([page_id for page_id, kind in rows if kind == batch], batch=bool(batch)))
+                   for batch in (0, 1))
 
 
 def clear_finished() -> int:
@@ -71,17 +75,18 @@ def clear_finished() -> int:
 def _recover() -> None:
     """Jobs that were running when the server stopped go back into the queue."""
     with db.tx() as conn:
-        conn.execute("UPDATE jobs SET status = 'queued', started_at = NULL WHERE status = 'running'")
+        conn.execute("UPDATE jobs SET status = 'queued', started_at = NULL "
+                     "WHERE status = 'running' AND batch_id IS NULL")
 
 
 def _claim(running: int) -> dict | None:
     """Take the next job, if there is one and another request may be sent."""
     if running >= db.get_settings()["concurrency"]:
         return None
-    if db.one_row("SELECT 1 FROM jobs WHERE status = 'queued' LIMIT 1") is None:
+    if db.one_row("SELECT 1 FROM jobs WHERE status = 'queued' AND batch = 0 LIMIT 1") is None:
         return None
     with db.tx() as conn:
-        row = conn.execute("SELECT id, page_id FROM jobs WHERE status = 'queued' "
+        row = conn.execute("SELECT id, page_id FROM jobs WHERE status = 'queued' AND batch = 0 "
                            "ORDER BY priority DESC, id LIMIT 1").fetchone()
         if row is None:
             return None
@@ -162,19 +167,24 @@ class Runner:
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._event: asyncio.Event | None = None
-        self._task: asyncio.Task | None = None
+        self._batch_event: asyncio.Event | None = None
+        self._tasks: list[asyncio.Task] = []
 
     async def start(self) -> None:
+        from . import batch  # which needs this module
         await asyncio.to_thread(_recover)
+        await asyncio.to_thread(batch.recover)
         self._loop, self._event = asyncio.get_running_loop(), asyncio.Event()
-        self._task = asyncio.create_task(self._dispatch(self._event))
+        self._batch_event = asyncio.Event()
+        self._tasks = [asyncio.create_task(self._dispatch(self._event)),
+                       asyncio.create_task(batch.run(self._batch_event))]
 
     async def stop(self) -> None:
         """Stop at once. Unfinished jobs are picked up at the next start."""
-        task, self._task, self._loop = self._task, None, None
-        if task:
+        tasks, self._tasks, self._loop = self._tasks, [], None
+        for task in tasks:
             task.cancel()
-            await asyncio.gather(task, return_exceptions=True)
+        await asyncio.gather(*tasks, return_exceptions=True)
 
     def wake(self) -> None:
         """Look at the queue now. May be called from any thread."""
@@ -182,6 +192,7 @@ class Runner:
         if loop and event:
             try:
                 loop.call_soon_threadsafe(event.set)
+                loop.call_soon_threadsafe(self._batch_event.set)
             except RuntimeError:
                 pass  # the loop has just been closed
 

@@ -16,7 +16,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
-from . import (config, db, defaults, export, gemini, imaging, jobs, library, queries, services,
+from . import (batch, config, db, defaults, export, gemini, imaging, jobs, library, queries, services,
                uploads, validation)
 from .errors import UserError, not_found
 
@@ -255,6 +255,7 @@ class TranscribeBody(Body):
     only_new: bool = False
     all_new: bool = False
     priority: bool = False
+    batch: bool = False
 
 
 def _require_credential() -> None:
@@ -286,11 +287,13 @@ def _pages_to_transcribe(body: TranscribeBody) -> list:
 def transcribe(body: TranscribeBody):
     rows = _pages_to_transcribe(body)
     _require_credential()
+    if body.batch:
+        batch.require_support()
     page_ids = [row["id"] for row in rows if not row["missing"]]
     if rows and not page_ids:
         raise UserError("The scans of these pages are not in the scans folder any more. "
                         "Put the files back and scan the folder again.")
-    job_ids = jobs.enqueue(page_ids, int(body.priority))
+    job_ids = jobs.enqueue(page_ids, int(body.priority), body.batch)
     return {"queued": len(job_ids), "job_ids": job_ids, "skipped": len(rows) - len(job_ids)}
 
 
@@ -313,6 +316,12 @@ def retry_jobs():
 @api.post("/jobs/clear")
 def clear_jobs():
     return {"cleared": jobs.clear_finished()}
+
+
+@api.post("/batches/{batch_id}/cancel")
+def cancel_batch(batch_id: int):
+    batch.cancel(batch_id)
+    return {"cancelled": True}
 
 
 @api.get("/jobs/{job_id}")

@@ -1,6 +1,7 @@
 // One document: all its pages on one screen, and actions on many pages at once.
 
 import { get, imageUrl, patch, post } from '../api.js';
+import { createBatchChoice } from '../batch-choice.js';
 import { attempt, h, toast } from '../dom.js';
 import { continueAddress, continueText } from '../place.js';
 import { recall, remember } from '../storage.js';
@@ -38,6 +39,7 @@ export async function mount(container, { params }) {
   const missingNotice = h('p', { class: 'missing-notice', hidden: true },
     'The file of this document is missing from the scans folder. Put it back and scan the folder again.');
   const continueLink = h('a', { class: 'continue-link' });
+  const batchChoice = createBatchChoice(nameTranscribeButton);
   const transcribeNewButton = button('Transcribe new pages', 'transcribe-new-button', () => transcribe(
     { document_id: params.id, only_new: true }));
   const resetImageButton = button('Remove these image settings', 'reset-image-settings-button', resetImageSettings);
@@ -103,7 +105,7 @@ export async function mount(container, { params }) {
       h('a', { class: 'back-link', href: '#/' }, 'Back to all documents'),
       h('label', null, 'Go to ', createDocumentSelect(documents, params.id, (chosen) => `#/doc/${chosen.id}`))),
     h('div', { class: 'document-head' }, title, counts,
-      h('span', { class: 'document-actions document-continue' }, continueLink, transcribeNewButton,
+      h('span', { class: 'document-actions document-continue' }, continueLink, transcribeNewButton, batchChoice.element,
         h('a', { class: 'download-link', href: `/api/documents/${params.id}/export.md` }, 'Download as Markdown'))),
     missingNotice,
     imageNotice,
@@ -128,6 +130,11 @@ export async function mount(container, { params }) {
         h('span', { class: 'page-cell', dataset: { job: 'queued' } }, 'In the queue'),
         h('span', { class: 'page-cell', dataset: { job: 'error' } }, 'Failed'))),
     noMatches, grid, selectionBar);
+
+  function nameTranscribeButton() {
+    selectionButtons[0].textContent = batchChoice.chosen() ? 'Transcribe as a batch' : 'Transcribe';
+  }
+  nameTranscribeButton();
 
   // --- Buttons ---
 
@@ -373,7 +380,7 @@ export async function mount(container, { params }) {
   // --- Actions ---
 
   async function transcribe(body) {
-    const { queued, skipped } = await post('/transcribe', body);
+    const { queued, skipped } = await post('/transcribe', { ...body, batch: batchChoice.chosen() });
     toast(`${pagesWere(queued)} added to the queue.`
       + (skipped ? ` ${pagesWere(skipped)} skipped because the scan is missing or the page is already in the queue.` : ''));
     await load();

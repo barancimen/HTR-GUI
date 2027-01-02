@@ -1,0 +1,276 @@
+"""Batches, against a made-up Google."""
+
+import base64
+import json
+import sqlite3
+
+import pytest
+from google.genai import errors
+
+from htr import batch, config, db, gemini, jobs, library, services
+
+
+class Remote(batch.FakeGoogle):
+    """The made-up Google, with failures on request and a list of the calls."""
+    SECONDS = 0.0
+
+    def __init__(self):
+        self.created, self.uploads, self.deleted = [], [], []
+        self.create_error = None
+        self.starts_anyway = False
+        self.fixed_state = None
+        self.content = None
+
+    def upload(self, path, mime_type):
+        answer = super().upload(path, mime_type)
+        self.uploads.append((answer[0], mime_type))
+        return answer
+
+    def create(self, model, file_name, token):
+        if self.create_error and not self.starts_anyway:
+            raise self.create_error
+        self.created.append(token)
+        name = super().create(model, file_name, token)
+        if self.create_error:
+            raise self.create_error
+        return name
+
+    def state(self, name):
+        return self.fixed_state or super().state(name)
+
+    def download(self, file_name):
+        return super().download(file_name) if self.content is None else self.content
+
+    def delete_file(self, name):
+        self.deleted.append(name)
+        super().delete_file(name)
+
+
+@pytest.fixture
+def remote(monkeypatch):
+    remote = Remote()
+    monkeypatch.setattr(batch, "_google", lambda: remote)
+    return remote
+
+
+@pytest.fixture
+def pages(database, scans):
+    """Pages in the library while nothing works on the queue."""
+    library.scan(scans)
+    batch.recover()
+    return [row["id"] for row in db.all_rows("SELECT id FROM pages ORDER BY id")]
+
+
+def job_rows():
+    return [dict(row) for row in db.all_rows("SELECT * FROM jobs ORDER BY id")]
+
+
+def statuses():
+    return [row["status"] for row in job_rows()]
+
+
+def batch_rows():
+    return [dict(row) for row in db.all_rows("SELECT * FROM batches ORDER BY id")]
+
+
+def api_error(code, message="no"):
+    return errors.APIError(code, {"error": {"code": code, "message": message, "status": "X"}})
+
+
+def test_through_the_api(library_client, wait_for_jobs):
+    ids = [page["id"] for page in library_client.get("/api/pages").json()["pages"]]
+    answer = library_client.post("/api/transcribe", json={"page_ids": ids[:3], "batch": True}).json()
+    assert answer["queued"] == 3
+    summary = wait_for_jobs()
+    assert summary["counts"]["done"] == 3
+    assert (summary["batches"], summary["batch_note"]) == ([], None)
+    version = library_client.get(f"/api/pages/{ids[0]}").json()
+    assert (version["status"], len(version["versions"])) == ("transcribed", 1)
+    assert list((config.data_dir() / "batches").iterdir()) == []
+
+
+def test_answers_are_stored_with_their_page(pages, remote):
+    jobs.enqueue(pages[:3], batch=True)
+    assert jobs._claim(0) is None  # the normal queue leaves them alone
+    batch._work()
+    assert statuses() == ["running"] * 3
+    jobs._recover()  # nor does a restart send them another time
+    assert statuses() == ["running"] * 3
+    batch._work()
+    assert statuses() == ["done"] * 3
+    row, = batch_rows()
+    assert row["status"] == "done"
+    assert sorted(remote.deleted) == sorted(name for name, _ in remote.uploads)
+    version = db.one_row("SELECT * FROM versions WHERE page_id = ?", (pages[1],))
+    assert "| book.pdf | p. 2]" in version["text"]
+    assert json.loads(version["usage"])["total_tokens"] > 0
+    assert json.loads(version["params"])["settings"]["model"] == version["model"]
+
+
+def test_examples_are_uploaded_once(pages, remote):
+    services.add_version(pages[0], "An example", "manual")
+    services.update_page(pages[0], {"status": "corrected", "is_example": True})
+    jobs.enqueue(pages[1:4], batch=True)
+    batch._work()
+    assert [kind for _, kind in remote.uploads] == ["image/jpeg", "application/jsonl"]
+    lines = remote._path(remote.uploads[1][0]).read_text().splitlines()
+    request = json.loads(lines[0])["request"]
+    example, text, page = request["contents"]
+    assert example["parts"][0]["fileData"]["fileUri"].endswith(remote.uploads[0][0])
+    assert "inlineData" not in example["parts"][0]
+    assert text == {"role": "model", "parts": [{"text": "An example"}]}
+    assert page["parts"][0]["inlineData"]["mimeType"] == "image/jpeg"
+    assert page["parts"][0]["mediaResolution"] == {"level": "MEDIA_RESOLUTION_ULTRA_HIGH"}
+    assert request["generationConfig"]["thinkingConfig"] == {"thinkingLevel": "LOW"}
+    assert request["generationConfig"]["maxOutputTokens"] == 16384
+    assert json.loads(job_rows()[0]["facts"])["example_page_ids"] == [pages[0]]
+
+
+def test_many_pages_become_several_batches(pages, remote, monkeypatch):
+    monkeypatch.setattr(batch, "MAX_PAGES", 4)
+    jobs.enqueue(pages, batch=True)
+    batch._work()
+    assert len(remote.created) == 2
+    monkeypatch.setattr(batch, "MAX_BYTES", 10)  # one page is already too much
+    jobs.enqueue(pages, batch=True)  # all are running, so nothing is added
+    batch._work()
+    assert statuses() == ["done"] * 6
+    jobs.enqueue(pages[:2], batch=True)
+    batch._work()
+    assert len(remote.created) == 4
+
+
+def test_unclear_answer_never_sends_twice(pages, remote):
+    remote.create_error, remote.starts_anyway = TimeoutError(), True
+    jobs.enqueue(pages[:2], batch=True)
+    batch._work()
+    assert (batch_rows()[0]["status"], statuses()) == ("sending", ["running"] * 2)
+    batch.recover()
+    assert batch_rows()[0]["status"] == "sending"
+    remote.create_error = None
+    batch._work()
+    assert batch_rows()[0]["status"] == "waiting"
+    batch._work()
+    assert statuses() == ["done"] * 2
+    assert len(remote.created) == 1
+
+
+def test_batch_that_never_started_is_sent_again(pages, remote):
+    remote.create_error = api_error(503)
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+    remote.create_error = None
+    batch._work()
+    assert (batch_rows()[0]["status"], remote.created) == ("sending", [])
+    with db.tx() as conn:
+        conn.execute("UPDATE batches SET sent_at = '2020-01-01T00:00:00Z'")
+    batch._work()
+    assert len(remote.created) == 1
+    batch._work()
+    assert statuses() == ["done"]
+
+
+def test_limit_keeps_the_pages_waiting(pages, remote):
+    remote.create_error = api_error(429, "quota")
+    jobs.enqueue(pages[:2], batch=True)
+    batch._work()
+    assert (statuses(), batch_rows()) == (["queued"] * 2, [])
+    assert "no more batches for now" in batch.summary()["batch_note"]
+    remote.create_error = None
+    batch._work()
+    assert remote.created == []  # not before the pause is over
+    batch._hold["until"] = 0
+    batch._work()
+    assert len(remote.created) == 1
+    assert batch.summary()["batch_note"] is None
+
+
+def test_refused_batch_fails_its_pages(pages, remote):
+    remote.create_error = api_error(403, "billing")
+    jobs.enqueue(pages[:2], batch=True)
+    batch._work()
+    assert statuses() == ["error"] * 2
+    assert "billing" in job_rows()[0]["error"]
+    remote.create_error = None
+    assert jobs.retry_errors() == 2
+    assert [row["batch"] for row in job_rows()] == [1, 1]
+
+
+@pytest.mark.parametrize("state, text", [
+    (("EXPIRED", None, None), "48 hours"), (("FAILED", None, "bad file"), "bad file")])
+def test_failed_batches(pages, remote, state, text):
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+    remote.fixed_state = state
+    batch._work()
+    assert text in job_rows()[0]["error"]
+
+
+def test_errors_and_gaps_in_the_answers(pages, remote):
+    ids = jobs.enqueue(pages[:3], batch=True)
+    batch._work()
+    good = {"candidates": [{"content": {"parts": [{"text": "Hello", "thoughtSignature": "x"}]},
+                            "finishReason": "STOP", "somethingNew": 1}], "somethingElse": {}}
+    remote.content = "\n".join(json.dumps(line) for line in (
+        {"key": str(ids[1]), "error": {"code": 3, "message": "bad image"}},
+        {"key": str(ids[0]), "response": good}, {"key": "999", "response": good})).encode()
+    batch._work()
+    first, second, third = job_rows()
+    assert first["status"] == "done"
+    assert db.one_row("SELECT text FROM versions")["text"].strip() == "Hello"
+    assert "bad image" in second["error"]
+    assert "did not include this page" in third["error"]
+
+
+def test_failed_check_is_repeated(pages, remote, monkeypatch):
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+    monkeypatch.setattr(remote, "download", lambda name: (_ for _ in ()).throw(ConnectionError()))
+    batch._work()
+    assert statuses() == ["running"]
+    assert "could not be reached" in batch.summary()["batches"][0]["error"]
+    monkeypatch.undo()
+    monkeypatch.setenv("HTR_FAKE_MODEL", "1")
+
+
+def test_cancelling(pages, remote):
+    jobs.enqueue(pages[:2], batch=True)
+    batch._work()
+    batch.cancel(batch_rows()[0]["id"])
+    assert batch_rows()[0]["status"] == "cancelling"
+    batch._work()
+    assert (batch_rows()[0]["status"], statuses()) == ("cancelled", ["cancelled"] * 2)
+
+
+def test_page_wanted_now_leaves_the_batch(pages):
+    jobs.enqueue(pages[:1], batch=True)
+    jobs.enqueue(pages[:1], priority=1)
+    assert jobs._claim(0)["page_id"] == pages[0]
+
+
+def test_vertex_is_refused(library_client, monkeypatch):
+    monkeypatch.setenv("HTR_FAKE_MODEL", "0")
+    monkeypatch.setattr(gemini, "credential_status", lambda: {"configured": True, "source": "vertex"})
+    answer = library_client.post("/api/transcribe", json={"all_new": True, "batch": True})
+    assert answer.status_code == 400
+    assert "Vertex AI" in answer.json()["detail"]
+
+
+def test_older_databases_get_the_new_columns(folders):
+    folders["data"].mkdir(parents=True)
+    with sqlite3.connect(config.db_path()) as conn:
+        conn.execute("CREATE TABLE jobs (id INTEGER PRIMARY KEY AUTOINCREMENT, page_id INTEGER NOT NULL, "
+                     "status TEXT NOT NULL, priority INTEGER NOT NULL DEFAULT 0, error TEXT, version_id INTEGER, "
+                     "created_at TEXT NOT NULL, started_at TEXT, finished_at TEXT)")
+        conn.execute("INSERT INTO jobs (page_id, status, created_at) VALUES (1, 'done', '')")
+    db.init()
+    db.init()
+    assert (job_rows()[0]["batch"], job_rows()[0]["status"]) == (0, "done")
+
+
+def test_image_is_sent_unchanged():
+    image = bytes(range(256)) * 4  # holds every character of base64
+    request = batch.request_json({"system_prompt": "", "image_jpeg": image, "examples": [],
+                                  "settings": db.defaults.DEFAULT_SETTINGS}, [])
+    data = request["contents"][0]["parts"][0]["inlineData"]["data"]
+    assert base64.b64decode(data, validate=True) == image

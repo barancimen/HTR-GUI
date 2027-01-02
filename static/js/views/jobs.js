@@ -13,6 +13,13 @@ const COUNTS = [
   ['cancelled', 'Cancelled'],
 ];
 
+const BATCH_STATES = {
+  preparing: 'Being prepared',
+  sending: 'Being sent to Google',
+  waiting: 'Waiting for Google',
+  cancelling: 'Being cancelled',
+};
+
 export async function mount(container) {
   let timer = null;
   let stopped = false;
@@ -22,6 +29,16 @@ export async function mount(container) {
   const connection = h('p', { class: 'error message-error', role: 'status', hidden: true });
   const runningList = h('ul', { class: 'jobs-running' });
   const noRunning = h('p', null, 'No page is being transcribed right now.');
+  const batchBody = h('tbody');
+  const batchNote = h('p', { class: 'batch-note', role: 'status' });
+  const batchTable = h('table', { class: 'jobs-batches' },
+    h('thead', null, h('tr', null, ['Sent', 'Pages', 'State', 'Actions'].map((name) =>
+      h('th', { scope: 'col' }, name)))),
+    batchBody);
+  const batchSection = h('section', { class: 'batches' }, h('h2', null, 'Batches'),
+    h('p', { class: 'help' }, 'Google usually answers within a day, and drops a batch after two days. '
+      + 'The app has to be running to fetch the answers, but it may be stopped in between.'),
+    batchNote, batchTable);
   const errorBody = h('tbody');
   const errorTable = h('table', { class: 'jobs-errors' },
     h('thead', null, h('tr', null, ['Document', 'Page', 'Time', 'Error'].map((name) =>
@@ -41,6 +58,17 @@ export async function mount(container) {
       h('td', null, h('a', { href: '#/page/' + job.page_id }, job.page_number)),
       h('td', null, formatDate(job.finished_at)),
       h('td', { class: 'job-error' }, job.error)));
+    syncRows(batchBody, jobs.batches, (batch) => h('tr', null,
+      h('td', null, batch.sent_at ? formatDate(batch.sent_at) : 'Not yet'),
+      h('td', null, batch.pages),
+      h('td', null, BATCH_STATES[batch.status],
+        batch.error && h('p', { class: 'job-error' }, `The last check failed and is repeated. ${batch.error}`)),
+      h('td', null, batch.status === 'cancelling' ? null
+        : actionButton('Cancel this batch', `/batches/${batch.id}/cancel`, () => 'The batch is being cancelled.'))));
+    batchTable.hidden = jobs.batches.length === 0;
+    setText(batchNote, jobs.batch_note || '');
+    batchNote.hidden = !jobs.batch_note;
+    batchSection.hidden = batchTable.hidden && batchNote.hidden;
     errorTable.hidden = jobs.errors.length === 0;
     noErrors.hidden = jobs.errors.length > 0;
     moreErrors.hidden = jobs.counts.error <= jobs.errors.length;
@@ -97,6 +125,7 @@ export async function mount(container) {
           `${cleared} entries were removed from the list.`))),
     h('p', { class: 'help' }, 'Clearing also removes the failed and cancelled entries from this list. '
       + 'The transcriptions are kept.'),
+    batchSection,
     h('section', null, h('h2', null, 'Running'), noRunning, runningList),
     h('section', null, h('h2', null, 'Failed'), noErrors, errorTable, moreErrors));
   await refresh();

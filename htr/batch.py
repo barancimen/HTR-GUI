@@ -1,0 +1,525 @@
+"""Transcription through Google's Batch API: half the price, but the answers
+can take a day or two.
+
+Jobs marked as batch jobs are collected into batches. A batch is a row in the
+database that goes through these states:
+
+  preparing   its images are being put into a file
+  sending     Google is being asked to start it
+  waiting     Google is working on it
+  cancelling  Google was asked to stop it
+  done, error, cancelled
+
+Asking Google twice would start, and charge for, two batches. So the row is
+"sending" before the request is made, and when no clear answer comes back the
+batch is looked up at Google by its token instead of being sent again.
+"""
+
+import asyncio
+import base64
+import json
+import logging
+import secrets
+import threading
+import time
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+from google.genai import errors, types
+
+from . import config, db, gemini, jobs
+from .errors import UserError, not_found
+
+log = logging.getLogger(__name__)
+
+MAX_PAGES = 200            # in one batch, so that the first answers come early
+MAX_BYTES = 1_000_000_000  # Google accepts files of up to 2 GB
+POLL_SECONDS = 60
+HOLD_SECONDS = 600         # before trying again after Google's limit was reached
+LOOKUP_SECONDS = 600       # a batch not listed at Google after this was never started
+GIVE_UP_HOURS = 72         # Google drops a batch after 48 hours
+REQUEST_TIMEOUT_MS = 600_000
+
+OPEN = ("preparing", "sending", "waiting", "cancelling")
+_UNCLEAR_CODES = {408, 500, 502, 503, 504}
+
+_hold = {"until": 0.0, "note": None}
+_stopping = threading.Event()
+
+
+# --- Google -----------------------------------------------------------------
+
+class Google:
+    """The calls that are made to Google. All of them block."""
+
+    @staticmethod
+    def _options() -> types.HttpOptions:
+        return types.HttpOptions(timeout=REQUEST_TIMEOUT_MS,
+                                 retry_options=types.HttpRetryOptions(attempts=1))
+
+    def upload(self, path: Path, mime_type: str) -> tuple[str, str]:
+        """Returns the name and the address of the uploaded file."""
+        file = gemini._get_client().files.upload(file=str(path), config=types.UploadFileConfig(
+            display_name=path.name, mime_type=mime_type, http_options=self._options()))
+        return file.name, file.uri
+
+    def create(self, model: str, file_name: str, token: str) -> str:
+        return gemini._get_client().batches.create(
+            model=model, src=file_name, config=types.CreateBatchJobConfig(
+                display_name=token, http_options=self._options())).name
+
+    def find(self, token: str) -> str | None:
+        for batch in gemini._get_client().batches.list(config=types.ListBatchJobsConfig(page_size=100)):
+            if batch.display_name == token:
+                return batch.name
+        return None
+
+    def state(self, name: str) -> tuple[str, str | None, str | None]:
+        """Returns the state, the name of the file with the answers and the error."""
+        batch = gemini._get_client().batches.get(name=name)
+        return (gemini._name(batch.state).removeprefix("JOB_STATE_"),
+                batch.dest.file_name if batch.dest else None,
+                batch.error.message if batch.error else None)
+
+    def download(self, file_name: str) -> bytes:
+        return gemini._get_client().files.download(file=file_name)
+
+    def cancel(self, name: str) -> None:
+        gemini._get_client().batches.cancel(name=name)
+
+    def delete_file(self, name: str) -> None:
+        gemini._get_client().files.delete(name=name)
+
+
+class FakeGoogle:
+    """Stands in for Google in test mode. Keeps its batches in the data folder."""
+
+    SECONDS = 1.0
+
+    def _path(self, name: str) -> Path:
+        folder = config.data_dir() / "fake-google"
+        folder.mkdir(parents=True, exist_ok=True)
+        return folder / name.replace("/", "-")
+
+    def upload(self, path: Path, mime_type: str) -> tuple[str, str]:
+        name = "files/" + secrets.token_hex(6)
+        self._path(name).write_bytes(path.read_bytes())
+        return name, "https://fake.invalid/" + name
+
+    def create(self, model: str, file_name: str, token: str) -> str:
+        name = "batches/" + secrets.token_hex(6)
+        self._path(name).write_text(json.dumps(
+            {"token": token, "file": file_name, "model": model, "at": time.time(), "cancelled": False}))
+        return name
+
+    def find(self, token: str) -> str | None:
+        for path in self._path("x").parent.glob("batches-*"):
+            if json.loads(path.read_text())["token"] == token:
+                return path.name.replace("-", "/", 1)
+        return None
+
+    def state(self, name: str) -> tuple[str, str | None, str | None]:
+        batch = json.loads(self._path(name).read_text())
+        if batch["cancelled"]:
+            return "CANCELLED", None, None
+        if time.time() < batch["at"] + self.SECONDS:
+            return "RUNNING", None, None
+        return "SUCCEEDED", name, None
+
+    def download(self, file_name: str) -> bytes:
+        batch = json.loads(self._path(file_name).read_text())
+        lines = [json.loads(line) for line in self._path(batch["file"]).read_text().splitlines()]
+
+        async def answer(line: dict) -> dict:
+            request = line["request"]
+            image = base64.b64decode(request["contents"][-1]["parts"][0]["inlineData"]["data"], validate=True)
+            examples = [None] * (len(request["contents"]) // 2)
+            try:
+                result = await gemini._fake_transcribe(
+                    request["systemInstruction"]["parts"][0]["text"], image, examples,
+                    {"model": batch["model"]})
+            except gemini.GeminiError as error:
+                return {"key": line["key"], "error": {"code": 3, "message": str(error)}}
+            usage = result.usage
+            return {"key": line["key"], "response": {
+                "candidates": [{"content": {"parts": [{"text": result.text}]}, "finishReason": "STOP"}],
+                "modelVersion": result.model,
+                "usageMetadata": {"promptTokenCount": usage["prompt_tokens"],
+                                  "candidatesTokenCount": usage["output_tokens"],
+                                  "totalTokenCount": usage["total_tokens"]}}}
+
+        async def answers() -> list[dict]:
+            return await asyncio.gather(*(answer(line) for line in lines))
+
+        return "\n".join(json.dumps(item) for item in asyncio.run(answers())).encode()
+
+    def cancel(self, name: str) -> None:
+        batch = json.loads(self._path(name).read_text())
+        self._path(name).write_text(json.dumps({**batch, "cancelled": True}))
+
+    def delete_file(self, name: str) -> None:
+        self._path(name).unlink(missing_ok=True)
+
+
+def _google():
+    return FakeGoogle() if config.fake_model() else Google()
+
+
+# --- The requests and the answers as JSON -----------------------------------
+
+def request_json(request: dict, example_uris: list[str]) -> dict:
+    """The request for one page. Its example images are uploaded files, because
+    the same ones go with many pages."""
+    settings = request["settings"]
+    contents = []
+    for content in gemini.build_contents(request["image_jpeg"], request["examples"], settings):
+        contents.append(content.model_dump(mode="json", by_alias=True, exclude_none=True))
+    for content, uri in zip(contents[:-1:2], example_uris, strict=True):
+        part = content["parts"][0]
+        del part["inlineData"]
+        part["fileData"] = {"fileUri": uri, "mimeType": "image/jpeg"}
+    # The SDK writes the variant of base64 that is meant for addresses.
+    contents[-1]["parts"][0]["inlineData"]["data"] = base64.b64encode(request["image_jpeg"]).decode()
+    options = {}
+    if settings.get("thinking_level"):
+        options["thinkingConfig"] = {"thinkingLevel": settings["thinking_level"].upper()}
+    for ours, theirs in (("temperature", "temperature"), ("max_output_tokens", "maxOutputTokens")):
+        if settings.get(ours) not in (None, ""):
+            options[theirs] = settings[ours]
+    result = {"contents": contents, "generationConfig": options}
+    if request["system_prompt"]:
+        result["systemInstruction"] = {"parts": [{"text": request["system_prompt"]}]}
+    return result
+
+
+def read_answer(answer: dict, settings: dict) -> gemini.TranscriptionResult:
+    """Only the known parts are read, so that something new does no harm."""
+    def pick(source: dict | None, *names: str) -> dict:
+        return {name: source[name] for name in names if (source or {}).get(name) is not None}
+
+    response = pick(answer, "modelVersion")
+    response["promptFeedback"] = pick(answer.get("promptFeedback"), "blockReason")
+    response["usageMetadata"] = pick(
+        answer.get("usageMetadata"), "promptTokenCount", "candidatesTokenCount",
+        "thoughtsTokenCount", "cachedContentTokenCount", "totalTokenCount")
+    response["candidates"] = [
+        {**pick(candidate, "finishReason"),
+         "content": {"parts": [pick(part, "text", "thought")
+                               for part in (candidate.get("content") or {}).get("parts") or []]}}
+        for candidate in answer.get("candidates") or []]
+    return gemini._read_response(types.GenerateContentResponse.model_validate(response), settings)
+
+
+# --- Sending ----------------------------------------------------------------
+
+def _folder() -> Path:
+    folder = config.data_dir() / "batches"
+    folder.mkdir(parents=True, exist_ok=True)
+    return folder
+
+
+def _collect() -> dict | None:
+    """Make a batch of the next waiting batch jobs."""
+    with db.tx() as conn:
+        rows = conn.execute("SELECT id, page_id FROM jobs WHERE status = 'queued' AND batch = 1 "
+                            "ORDER BY priority DESC, id LIMIT ?", (MAX_PAGES,)).fetchall()
+        if not rows:
+            return None
+        token, now = "htr-" + secrets.token_hex(8), db.now()
+        batch_id = conn.execute("INSERT INTO batches (token, status, model, created_at) "
+                                "VALUES (?, 'preparing', ?, ?)",
+                                (token, db.get_settings()["model"], now)).lastrowid
+        conn.executemany("UPDATE jobs SET status = 'running', batch_id = ?, started_at = ? WHERE id = ?",
+                         [(batch_id, now, row["id"]) for row in rows])
+        return {"id": batch_id, "token": token, "jobs": [dict(row) for row in rows]}
+
+
+def _put_back(batch_id: int) -> None:
+    """Undo a batch that Google never started."""
+    with db.tx() as conn:
+        conn.execute("UPDATE jobs SET status = 'queued', batch_id = NULL, started_at = NULL, facts = NULL "
+                     "WHERE batch_id = ? AND status = 'running'", (batch_id,))
+        conn.execute("DELETE FROM batches WHERE id = ?", (batch_id,))
+
+
+def _close(batch_id: int, status: str, error: str | None = None, page_error: str | None = None) -> None:
+    """End a batch. Pages that got no answer get the same end."""
+    now = db.now()
+    with db.tx() as conn:
+        conn.execute("UPDATE jobs SET status = ?, error = ?, finished_at = ? "
+                     "WHERE batch_id = ? AND status = 'running'",
+                     ("cancelled" if status == "cancelled" else "error", page_error or error, now, batch_id))
+        conn.execute("UPDATE batches SET status = ?, error = ?, finished_at = ? WHERE id = ?",
+                     (status, error, now, batch_id))
+
+
+def _status(batch_id: int) -> str | None:
+    row = db.one_row("SELECT status FROM batches WHERE id = ?", (batch_id,))
+    return row and row["status"]
+
+
+def _write_requests(batch: dict, path: Path, google, files: list[str]) -> int:
+    """Write one line per page. Returns the number of pages in the file."""
+    uris: dict[bytes, str] = {}
+    written = 0
+    with path.open("w", encoding="utf-8") as output:
+        for job in batch["jobs"]:
+            if _stopping.is_set() or _status(batch["id"]) != "preparing":
+                return 0
+            if output.tell() > MAX_BYTES:
+                break
+            try:
+                request, facts = jobs._prepare(job["page_id"])
+            except Exception as error:
+                jobs._fail(job, error)
+                continue
+            for example in request["examples"]:
+                if example.image_jpeg not in uris:
+                    image = path.with_suffix(".jpg")
+                    image.write_bytes(example.image_jpeg)
+                    name, uris[example.image_jpeg] = google.upload(image, "image/jpeg")
+                    files.append(name)
+                    image.unlink()
+            line = {"key": str(job["id"]), "request": request_json(
+                request, [uris[example.image_jpeg] for example in request["examples"]])}
+            output.write(json.dumps(line) + "\n")
+            with db.tx() as conn:
+                conn.execute("UPDATE jobs SET facts = ? WHERE id = ?", (db.dumps(facts), job["id"]))
+            written += 1
+    # What did not fit goes into the next batch.
+    with db.tx() as conn:
+        conn.execute("UPDATE jobs SET status = 'queued', batch_id = NULL, started_at = NULL "
+                     "WHERE batch_id = ? AND status = 'running' AND facts IS NULL", (batch["id"],))
+    return written
+
+
+def _wait_and_retry(note: str) -> None:
+    _hold.update(until=time.monotonic() + HOLD_SECONDS, note=note)
+
+
+def _send_next() -> bool:
+    """Send one batch. Returns whether to go on with the next one."""
+    if time.monotonic() < _hold["until"]:
+        return False
+    batch = _collect()
+    if batch is None:
+        _hold["note"] = None
+        return False
+    google, files = _google(), []
+    path = _folder() / f"{batch['token']}.jsonl"
+    settings = db.get_settings()
+    asked = keep_files = False
+    try:
+        written = _write_requests(batch, path, google, files)
+        if _stopping.is_set():
+            _put_back(batch["id"])
+            return False
+        if not written:
+            if _status(batch["id"]) == "preparing":
+                _close(batch["id"], "error", "None of its pages could be prepared.")
+            return True
+        name, _ = google.upload(path, "application/jsonl")
+        files.append(name)
+        with db.tx() as conn:
+            asked = conn.execute(
+                "UPDATE batches SET status = 'sending', files = ?, sent_at = ? "
+                "WHERE id = ? AND status = 'preparing'",
+                (db.dumps(files), db.now(), batch["id"])).rowcount == 1
+        if not asked:  # cancelled in the meantime
+            return True
+        remote = google.create(settings["model"], name, batch["token"])
+        keep_files = True
+        with db.tx() as conn:
+            conn.execute("UPDATE batches SET status = 'waiting', name = ? WHERE id = ?",
+                         (remote, batch["id"]))
+        _hold["note"] = None
+        return True
+    except Exception as exc:
+        code = exc.code if isinstance(exc, errors.APIError) else None
+        if asked and (code is None or code in _UNCLEAR_CODES):
+            # Google may have started it. _look_up() finds out.
+            keep_files = True
+            log.warning("It is not clear whether batch %s was started", batch["token"])
+            return False
+        error = gemini._explain(exc, settings, 0, 1)
+        if not isinstance(exc, (errors.APIError, *gemini._CONNECTION_ERRORS, *gemini._TIMEOUT_ERRORS)):
+            log.exception("Batch %s could not be sent", batch["token"])
+        if code == 429:
+            _put_back(batch["id"])
+            _wait_and_retry("Google accepts no more batches for now. The waiting pages are sent when "
+                            f"there is room again. {error}")
+        elif error.retryable:
+            _put_back(batch["id"])
+            _wait_and_retry(f"The next batch could not be sent and is tried again later. {error}")
+        else:
+            _close(batch["id"], "error", str(error))
+        return False
+    finally:
+        path.unlink(missing_ok=True)
+        path.with_suffix(".jpg").unlink(missing_ok=True)
+        if not keep_files:
+            _delete_files(google, files)
+
+
+def _delete_files(google, files: list[str]) -> None:
+    """Google deletes them after two days anyway."""
+    for name in files:
+        try:
+            google.delete_file(name)
+        except Exception as error:
+            log.info("The file %s could not be deleted: %s", name, type(error).__name__)
+
+
+# --- Following ----------------------------------------------------------------
+
+def _age(moment: str) -> timedelta:
+    return datetime.now(timezone.utc) - datetime.fromisoformat(moment)
+
+
+def _look_up(batch) -> None:
+    """Find out whether a batch was started when no clear answer came back."""
+    name = _google().find(batch["token"])
+    if name:
+        with db.tx() as conn:
+            conn.execute("UPDATE batches SET status = 'waiting', name = ? WHERE id = ?", (name, batch["id"]))
+    elif _age(batch["sent_at"]).total_seconds() > LOOKUP_SECONDS:
+        _put_back(batch["id"])
+        _delete_files(_google(), db.loads(batch["files"], []))
+
+
+def _check(batch) -> None:
+    google = _google()
+    state, answers, error = google.state(batch["name"])
+    if state in ("SUCCEEDED", "PARTIALLY_SUCCEEDED", "CANCELLED"):
+        if answers:
+            _store(batch, google.download(answers))
+        if state == "CANCELLED":
+            _close(batch["id"], "cancelled")
+        else:
+            _close(batch["id"], "done",
+                   page_error="Google's answer for the batch did not include this page. Try again.")
+    elif state == "EXPIRED":
+        _close(batch["id"], "error", "Google did not get to this batch within 48 hours. Try again.")
+    elif state == "FAILED":
+        _close(batch["id"], "error", "Google could not process this batch. Google's message: "
+               + gemini._redact(error or "no details"))
+    else:
+        if batch["error"]:
+            with db.tx() as conn:
+                conn.execute("UPDATE batches SET error = NULL WHERE id = ?", (batch["id"],))
+        return
+    _delete_files(google, db.loads(batch["files"], []))
+
+
+def _store(batch, content: bytes) -> None:
+    """Store the answers. A page that has its answer already is left alone, so
+    this can be repeated after an interruption."""
+    waiting = {row["id"]: row for row in db.all_rows(
+        "SELECT id, page_id, facts FROM jobs WHERE batch_id = ? AND status = 'running'", (batch["id"],))}
+    for line in content.decode("utf-8").splitlines():
+        if not line.strip():
+            continue
+        answer = json.loads(line)
+        job = waiting.get(int(answer.get("key") or 0))
+        if job is None:
+            continue
+        facts = db.loads(job["facts"], {})
+        settings = facts["params"]["settings"]
+        try:
+            if not answer.get("response"):
+                message = (answer.get("error") or {}).get("message") or "no details"
+                raise gemini.GeminiError("Gemini could not transcribe this page. Google's message: "
+                                         + gemini._redact(message))
+            jobs._finish(dict(job), read_answer(answer["response"], settings), facts)
+        except Exception as error:
+            if not isinstance(error, (gemini.GeminiError, UserError)):
+                log.exception("The answer for job %s could not be stored", job["id"])
+            jobs._fail(dict(job), error)
+
+
+def _follow() -> None:
+    for batch in db.all_rows("SELECT * FROM batches WHERE status IN ('sending', 'waiting', 'cancelling')"):
+        try:
+            (_check if batch["name"] else _look_up)(batch)
+        except Exception as exc:
+            message = str(gemini._explain(exc, db.get_settings(), 0, 1))
+            log.warning("Batch %s could not be checked: %s", batch["token"], message)
+            if _age(batch["sent_at"]) > timedelta(hours=GIVE_UP_HOURS):
+                _close(batch["id"], "error", message)
+            else:
+                with db.tx() as conn:
+                    conn.execute("UPDATE batches SET error = ? WHERE id = ?", (message, batch["id"]))
+
+
+# --- For the rest of the app ---------------------------------------------------
+
+def require_support() -> None:
+    if not config.fake_model() and gemini.credential_status()["source"] == "vertex":
+        raise UserError("Batches only work with a Gemini API key, and the app is set up for Vertex AI. "
+                        "Send the pages without a batch.")
+
+
+def cancel(batch_id: int) -> None:
+    batch = db.one_row("SELECT * FROM batches WHERE id = ?", (batch_id,))
+    if batch is None:
+        raise not_found("batch")
+    if batch["status"] == "preparing":
+        _close(batch_id, "cancelled")
+    elif batch["status"] == "sending":
+        raise UserError("This batch is just being sent. Try again in a few minutes.")
+    elif batch["status"] == "waiting":
+        try:
+            _google().cancel(batch["name"])
+        except Exception as exc:
+            raise UserError(str(gemini._explain(exc, db.get_settings(), 0, 1))) from None
+        with db.tx() as conn:
+            conn.execute("UPDATE batches SET status = 'cancelling' WHERE id = ? AND status = 'waiting'",
+                         (batch_id,))
+        jobs.runner.wake()
+
+
+def summary() -> dict:
+    rows = db.all_rows(
+        "SELECT b.id, b.status, b.error, b.created_at, b.sent_at, COUNT(j.id) AS pages FROM batches b "
+        "LEFT JOIN jobs j ON j.batch_id = b.id WHERE b.status IN ('preparing', 'sending', 'waiting', 'cancelling') "
+        "GROUP BY b.id ORDER BY b.id")
+    waiting = db.one_row("SELECT COUNT(*) AS n FROM jobs WHERE status = 'queued' AND batch = 1")["n"]
+    return {"batches": [dict(row) for row in rows], "batch_note": _hold["note"] if waiting else None}
+
+
+def recover() -> None:
+    """After a start: a batch that was not sent yet is made again."""
+    _stopping.clear()
+    _hold.update(until=0.0, note=None)
+    for row in db.all_rows("SELECT id FROM batches WHERE status = 'preparing'"):
+        _put_back(row["id"])
+    for path in _folder().iterdir():
+        path.unlink()
+
+
+def _work() -> None:
+    _follow()
+    while not _stopping.is_set() and _send_next():
+        pass
+
+
+async def run(event: asyncio.Event) -> None:
+    """Runs for as long as the app. Stops between two pages."""
+    try:
+        while True:
+            event.clear()
+            work = asyncio.create_task(asyncio.to_thread(_work))
+            try:
+                await asyncio.shield(work)
+            except asyncio.CancelledError:
+                _stopping.set()
+                await asyncio.gather(work, return_exceptions=True)
+                raise
+            except Exception:
+                log.exception("The batches could not be handled")
+            try:
+                await asyncio.wait_for(event.wait(), 0.5 if config.fake_model() else POLL_SECONDS)
+            except TimeoutError:
+                pass
+    finally:
+        _stopping.set()

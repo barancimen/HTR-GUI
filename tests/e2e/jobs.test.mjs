@@ -62,3 +62,25 @@ test('failed pages are listed with links and can be tried again', async () => {
   assert.equal(await page.isVisible('.jobs-errors'), false);
   assert.deepEqual(page.problems, []);
 });
+
+test('pages can be sent as a batch', async () => {
+  page.setDefaultTimeout(8000);
+  await page.goto(app.baseUrl + '/#/');
+  const row = page.locator('.document-row', { hasText: 'notebook-2019.pdf' });
+  const id = await row.getAttribute('data-document-id');
+  await page.goto(`${app.baseUrl}/#/doc/${id}`);
+  await page.getByLabel('As a batch, at half price').check();
+  await page.locator('.select-all-button').click();
+  const request = page.waitForRequest((candidate) => candidate.url().endsWith('/api/transcribe'));
+  await page.getByRole('button', { name: 'Transcribe as a batch', exact: true }).click();
+  assert.equal((await request).postDataJSON().batch, true);
+  await page.goto(app.baseUrl + '/#/jobs');
+  await app.waitForQueue();
+  await waitForCount('done', total + 4);
+  assert.ok(await page.locator('.batches').isHidden());
+
+  // The choice is remembered.
+  await page.goto(app.baseUrl + '/#/');
+  assert.ok(await page.getByLabel('As a batch, at half price').isChecked());
+  assert.deepEqual(page.problems, []);
+});

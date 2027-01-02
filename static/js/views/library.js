@@ -2,6 +2,7 @@
 // concern more than one document.
 
 import { get, post } from '../api.js';
+import { createBatchChoice } from '../batch-choice.js';
 import { attempt, clear, h, toast } from '../dom.js';
 import { continueAddress, continueText, lastDocument, placeIn } from '../place.js';
 import { documentLabel } from './document-select.js';
@@ -38,6 +39,7 @@ export async function mount(container) {
     corrected: h('dd', { class: 'total-corrected' }),
   };
   const transcribeAllButton = button('Transcribe all new pages', 'transcribe-all-button', transcribeAll);
+  const batchChoice = createBatchChoice();
   const nextReviewButton = button('Go to the next page to review', 'next-review-button',
     () => goToNext('review', 'There are no transcribed pages waiting for review.'));
   const nextUncertainButton = button('Go to the next page with uncertain marks', 'next-uncertain-button',
@@ -79,7 +81,7 @@ export async function mount(container) {
       'Transcription needs a Google API key. ', h('a', { href: '#/settings' }, 'Add a key in the settings'), '.'),
     resume,
     h('div', { class: 'library-actions' },
-      transcribeAllButton, ' ', nextReviewButton, ' ', nextUncertainButton, ' ', exportButton),
+      transcribeAllButton, batchChoice.element, nextReviewButton, ' ', nextUncertainButton, ' ', exportButton),
     exportResult,
     folder,
     h('section', { class: 'library-documents' }, emptyMessage, table)));
@@ -191,7 +193,7 @@ export async function mount(container) {
     };
     const go = h('a', { class: 'continue-link' });
     const transcribe = button('Transcribe new pages', 'transcribe-document-button', async () => {
-      reportQueued(await post('/transcribe', { document_id: doc.id, only_new: true }));
+      reportQueued(await post('/transcribe', { document_id: doc.id, only_new: true, batch: batchChoice.chosen() }));
       await refresh();
     });
     const node = h('tr', { class: 'document-row', dataset: { documentId: doc.id } },
@@ -265,7 +267,7 @@ export async function mount(container) {
   async function transcribeAll() {
     const pages = sum((doc) => doc.counts.new);
     if (!window.confirm(`This sends ${count(pages, 'new page')} to the model. Do you want to start?`)) return;
-    reportQueued(await post('/transcribe', { all_new: true }));
+    reportQueued(await post('/transcribe', { all_new: true, batch: batchChoice.chosen() }));
     await refresh();
   }
 

@@ -9,7 +9,7 @@ import re
 import sqlite3
 from typing import Callable
 
-from . import db, services, textops
+from . import batch, db, services, textops
 from .errors import UserError, not_found
 from .library import natural_key
 
@@ -352,8 +352,9 @@ def jobs_summary() -> dict:
     source = ("FROM jobs j JOIN pages p ON p.id = j.page_id "
               "JOIN documents d ON d.id = p.document_id WHERE j.status = ")
     running = db.all_rows("SELECT j.id, j.page_id, d.name AS document_name, p.page_number, "
-                          f"j.started_at {source} 'running' ORDER BY j.id")
+                          f"j.started_at {source} 'running' AND j.batch_id IS NULL ORDER BY j.id")
     errors = db.all_rows("SELECT j.id, j.page_id, d.name AS document_name, p.page_number, j.error, "
                          f"j.finished_at {source} 'error' ORDER BY j.finished_at DESC, j.id DESC LIMIT 100")
     return {"counts": counts, "active": counts["queued"] + counts["running"] > 0,
-            "running": [dict(row) for row in running], "errors": [dict(row) for row in errors]}
+            "running": [dict(row) for row in running], "errors": [dict(row) for row in errors],
+            **batch.summary()}

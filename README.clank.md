@@ -38,6 +38,10 @@ A PDF is one document. A folder of images is one document whose pages are the im
 
 Every request to the model adds a version to the page. Versions can be compared, copied and deleted on the page.
 
+### Batches
+
+Tick "As a batch, at half price" next to the button that transcribes pages to send them through Google's Batch API. Google charges half the price, usually answers within a day and drops a batch after two days. Pages are sent up to 200 at a time. The Queue page lists the batches and can cancel them. The app fetches the answers while it runs, and can be stopped and started in between. "Transcribe again" on a page never uses a batch. Batches need a paid Gemini API key and do not work with Vertex AI.
+
 ## Moving around
 
 The Documents page lists every document with its progress and a link that opens it where you left off. That is the page you last had open in it, or its first page that is not corrected yet. "Add scans" holds the upload form and the button that scans the folder again.
@@ -108,6 +112,7 @@ Such a commit takes about 18 seconds longer. If the page hasn't changed, the pic
 | `htr/textops.py` | The marks, the differences between versions and the error rate. |
 | `htr/gemini.py` | The request to Gemini. |
 | `htr/jobs.py` | The transcription queue. |
+| `htr/batch.py` | Sending pages through the Batch API and fetching the answers. |
 | `htr/app.py` | The HTTP API. Its reference is at `/docs` while the app runs. |
 | `static/js/views/` | One module for each page of the interface. |
 | `static/css/app.css` | Monochrome light and dark themes, shared page grid, forms, tables and the split scan and transcription workspace. |

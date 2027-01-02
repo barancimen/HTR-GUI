@@ -81,11 +81,29 @@ CREATE TABLE IF NOT EXISTS jobs (
   version_id INTEGER,
   created_at TEXT NOT NULL,
   started_at TEXT,
+  finished_at TEXT,
+  batch INTEGER NOT NULL DEFAULT 0,
+  batch_id INTEGER,
+  facts TEXT
+);
+CREATE TABLE IF NOT EXISTS batches (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  token TEXT NOT NULL UNIQUE,
+  name TEXT,
+  status TEXT NOT NULL,
+  model TEXT NOT NULL,
+  files TEXT,
+  error TEXT,
+  created_at TEXT NOT NULL,
+  sent_at TEXT,
   finished_at TEXT
 );
 CREATE INDEX IF NOT EXISTS jobs_page ON jobs(page_id, id);
 CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, priority DESC, id);
 """
+
+# Columns that were added after the first release, for databases made before.
+_ADDED_COLUMNS = {"jobs": {"batch": "INTEGER NOT NULL DEFAULT 0", "batch_id": "INTEGER", "facts": "TEXT"}}
 
 _local = threading.local()
 
@@ -136,6 +154,12 @@ def init() -> None:
     """Create the schema and the first prompt. Safe to call repeatedly."""
     connect().executescript(SCHEMA)
     with tx() as conn:
+        for table, columns in _ADDED_COLUMNS.items():
+            existing = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})")}
+            for name, kind in columns.items():
+                if name not in existing:
+                    conn.execute(f"ALTER TABLE {table} ADD COLUMN {name} {kind}")
+        conn.execute("CREATE INDEX IF NOT EXISTS jobs_batch ON jobs(batch_id)")
         if conn.execute("SELECT 1 FROM prompts LIMIT 1").fetchone() is None:
             conn.execute("INSERT INTO prompts (text, created_at) VALUES (?, ?)",
                          (defaults.DEFAULT_PROMPT, now()))
