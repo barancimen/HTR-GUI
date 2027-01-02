@@ -18,6 +18,10 @@ const count = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 const pagesWere = (n) => count(n, 'page was', 'pages were');
 const isWaiting = (page) => page.job_status === 'queued' || page.job_status === 'running';
 
+// The filters and the selected pages of each document, kept while the app is
+// open, so that looking at a page and coming back does not lose them.
+const choices = new Map();
+
 export async function mount(container, { params }) {
   const url = '/documents/' + params.id;
   let closed = false;
@@ -30,7 +34,11 @@ export async function mount(container, { params }) {
   let withScans = recall('htr.pages') === 'scans';
   const busy = new Set();
   const cells = new Map(); // page id -> cell
-  const selected = new Set(); // page ids
+  if (!choices.has(params.id)) {
+    choices.set(params.id, { status: '', style: 'all', uncertain: false, failed: false, selected: new Set() });
+  }
+  const chosen = choices.get(params.id);
+  const { selected } = chosen; // page ids
 
   const documents = await get('/documents');
 
@@ -54,6 +62,9 @@ export async function mount(container, { params }) {
   const styleFilter = h('select', { id: 'filter-style', onchange: applyFilters });
   const uncertainFilter = h('input', { type: 'checkbox', id: 'filter-uncertain', onchange: applyFilters });
   const failedFilter = h('input', { type: 'checkbox', id: 'filter-failed', onchange: applyFilters });
+  statusFilter.value = chosen.status;
+  uncertainFilter.checked = chosen.uncertain;
+  failedFilter.checked = chosen.failed;
   const pageInput = h('input', {
     type: 'text', inputmode: 'numeric', size: 4, autocomplete: 'off', class: 'page-number-input',
   });
@@ -106,7 +117,7 @@ export async function mount(container, { params }) {
   const view = h('div', { class: 'document-view' },
     h('p', { class: 'document-nav' },
       h('a', { class: 'back-link', href: '#/' }, 'Back to all documents'),
-      h('label', null, 'Go to ', createDocumentSelect(documents, params.id, (chosen) => `#/doc/${chosen.id}`))),
+      h('label', null, 'Go to ', createDocumentSelect(documents, params.id, (other) => `#/doc/${other.id}`))),
     h('div', { class: 'document-head' }, title, counts,
       h('span', { class: 'document-actions document-continue' }, continueLink, transcribeNewButton, batchChoice.element,
         h('a', { class: 'download-link', href: `/api/documents/${params.id}/export.md` }, 'Download as Markdown'))),
@@ -219,8 +230,8 @@ export async function mount(container, { params }) {
       if (ids.has(id)) continue;
       cell.node.remove();
       cells.delete(id);
-      selected.delete(id);
     }
+    for (const id of selected) if (!ids.has(id)) selected.delete(id);
     let next = grid.firstChild;
     for (const page of doc.pages) {
       let cell = cells.get(page.id);
@@ -304,7 +315,7 @@ export async function mount(container, { params }) {
   // Names of styles are written with "=" in front, so that no name can be
   // confused with "all" or "none".
   function updateStyleFilter() {
-    const current = styleFilter.value || 'all';
+    const current = styleFilter.value || chosen.style;
     const styles = new Set(doc.pages.map((page) => page.style).filter(Boolean));
     if (current.startsWith('=')) styles.add(current.slice(1));
     const names = [...styles].sort((a, b) => a.localeCompare(b));
@@ -320,6 +331,7 @@ export async function mount(container, { params }) {
   function applyFilters() {
     const status = statusFilter.value;
     const style = styleFilter.value;
+    Object.assign(chosen, { status, style, uncertain: uncertainFilter.checked, failed: failedFilter.checked });
     let shown = 0;
     for (const { page, node } of cells.values()) {
       const matches = (!status || page.status === status)

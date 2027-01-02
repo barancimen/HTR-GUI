@@ -187,3 +187,35 @@ test('the view is still followed after a reload failed, and opens without the na
   await page.unroute('**/api/styles');
   page.problems.length = 0; // the browser notes every failed request
 });
+
+test('the filters and the selection are kept while another page is open', async () => {
+  await openDocument();
+  const pages = await pagesNow();
+  await app.api('POST', '/pages/bulk', { page_ids: pages.slice(0, 3).map((item) => item.id), style: 'pencil' });
+  await app.api('POST', `/pages/${pages[1].id}/versions`, { text: 'A {?word?}' });
+  await app.api('POST', `/pages/${pages[2].id}/versions`, { text: 'A {?word?}' });
+  await openDocument();
+  await page.locator('.page-grid .page-checkbox').nth(4).check();
+  await page.selectOption('#filter-status', 'transcribed');
+  await page.selectOption('#filter-style', '=pencil');
+  await page.locator('#filter-uncertain').check();
+  assert.deepEqual(await numbers(), ['2', '3']);
+  await page.locator('.page-grid .page-cell:not([hidden]) .page-number').first().click();
+  await page.locator('.page-view').waitFor();
+  await page.goBack();
+  await page.locator('.page-grid .page-cell').first().waitFor({ state: 'attached' });
+  assert.deepEqual(await numbers(), ['2', '3']);
+  assert.equal(await page.inputValue('#filter-status'), 'transcribed');
+  assert.equal(await page.inputValue('#filter-style'), '=pencil');
+  assert.ok(await page.locator('#filter-uncertain').isChecked());
+  assert.match(await text('.selection-count'), /^1 page is selected\. 1 of them is hidden/);
+
+  // Another document has its own.
+  const other = (await app.api('GET', '/documents')).find((item) => item.id !== doc.id);
+  await page.selectOption('.document-select', String(other.id));
+  await page.locator('h1', { hasText: other.name }).waitFor();
+  assert.equal(await page.inputValue('#filter-status'), '');
+  assert.equal((await numbers()).length, other.page_count);
+  assert.ok(await page.locator('.selection-bar').isHidden());
+  assert.deepEqual(page.problems, []);
+});
