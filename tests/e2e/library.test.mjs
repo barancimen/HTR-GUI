@@ -1,7 +1,7 @@
 // The library view: scanning, uploading, counts and actions on everything.
 
 import assert from 'node:assert/strict';
-import { writeFile } from 'node:fs/promises';
+import { copyFile, mkdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
 import { openBrowser, openPage, startApp } from './helpers.mjs';
@@ -64,5 +64,32 @@ test('a scan shows the documents, what was added and unreadable files', async ()
   assert.equal(await pdf.locator('.continue-link').innerText(), 'Continue at page 2');
   assert.equal(await pdf.locator('.continue-link').getAttribute('href'), `#/doc/${id}/page/2`);
   assert.ok(!await page.locator('.library-folder').getAttribute('open'), 'the upload form is folded away');
+  assert.deepEqual(page.problems, []);
+});
+
+test('the link to continue with keeps the keyboard focus while the queue is followed', async () => {
+  const batches = await app.api('GET', '/jobs');
+  await page.route('**/api/jobs', (route) => route.fulfill({ json: { ...batches, active: true } }));
+  const polled = () => page.waitForResponse('**/api/documents');
+  await page.reload();
+  await page.locator('.continue-place a').focus();
+  await polled();
+  await polled();
+  assert.ok(await page.locator('.continue-place a').evaluate((node) => node === document.activeElement));
+  await page.unroute('**/api/jobs');
+});
+
+test('the list of documents shows the name first and the folder after it', async () => {
+  await mkdir(path.join(app.library, 'archive/box 3'), { recursive: true });
+  await copyFile(path.join(app.library, 'notebook-2019.pdf'), path.join(app.library, 'archive/box 3/notebook-2019.pdf'));
+  await app.api('POST', '/library/scan', {});
+  const doc = (await app.api('GET', '/documents')).find((item) => item.path.startsWith('archive/'));
+  await page.goto(`${app.baseUrl}/#/doc/${doc.id}`);
+  const select = page.locator('.document-select');
+  const option = select.locator(`option[value="${doc.id}"]`);
+  assert.equal(await option.textContent(), 'notebook-2019.pdf (archive/box 3)');
+  assert.equal(await option.getAttribute('title'), 'archive/box 3/notebook-2019.pdf');
+  assert.match(await select.getAttribute('title'), /^archive\/box 3\/notebook-2019\.pdf\n/);
+  await page.goto(app.baseUrl + '/#/');
   assert.deepEqual(page.problems, []);
 });

@@ -47,7 +47,8 @@ export async function mount(container) {
   const exportButton = button('Write all documents to Markdown files', 'export-button', exportAll);
   const exportResult = h('p', { class: 'export-result', role: 'status', hidden: true });
 
-  const resume = h('p', { class: 'continue-place', hidden: true });
+  const resumeLink = h('a', { class: 'continue-link' });
+  const resume = h('p', { class: 'continue-place', hidden: true }, resumeLink);
   const folder = h('details', { class: 'library-folder' },
     h('summary', null, 'Add scans'),
     h('p', { class: 'scan-folder' },
@@ -159,8 +160,8 @@ export async function mount(container) {
     const last = lastDocument(documents);
     resume.hidden = !last;
     if (last) {
-      clear(resume).append(h('a', { class: 'continue-link', href: continueAddress(last) },
-        `Continue with ${documentLabel(last)} at page ${placeIn(last.id)}`));
+      resumeLink.href = continueAddress(last);
+      resumeLink.textContent = `Continue with ${documentLabel(last)} at page ${placeIn(last.id)}`;
     }
     const ids = new Set(documents.map((doc) => doc.id));
     for (const [id, row] of rows) {
