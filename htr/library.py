@@ -9,8 +9,6 @@ from PIL import Image
 
 from . import config, db, imaging, textops
 
-TIFF_EXTS = {".tif", ".tiff"}
-
 # Held while the library folder is scanned or files are added to it.
 lock = threading.RLock()
 
@@ -87,7 +85,7 @@ def _find_documents(root: Path, errors: list[dict]) -> tuple[dict, set]:
         suffix = os.path.splitext(path)[1].lower()
         try:
             count = 1
-            if suffix == ".pdf" or suffix in TIFF_EXTS:
+            if suffix == ".pdf" or suffix in imaging.TIFF_EXTS:
                 count = imaging.count_pages(root / path)
                 if count < 1:
                     raise ValueError("it has no pages")
