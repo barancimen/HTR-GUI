@@ -10,7 +10,7 @@ Jobs with batch = 1 are sent through the Batch API instead, by batch.py.
 import asyncio
 import logging
 
-from . import config, db, gemini, imaging, services, textops
+from . import config, db, gemini, imaging, lock, services, textops
 from .errors import UserError
 
 log = logging.getLogger(__name__)
@@ -172,6 +172,7 @@ class Runner:
 
     async def start(self) -> None:
         from . import batch  # which needs this module
+        lock.take()
         await asyncio.to_thread(_recover)
         await asyncio.to_thread(batch.recover)
         self._loop, self._event = asyncio.get_running_loop(), asyncio.Event()
@@ -185,6 +186,7 @@ class Runner:
         for task in tasks:
             task.cancel()
         await asyncio.gather(*tasks, return_exceptions=True)
+        lock.release()
 
     def wake(self) -> None:
         """Look at the queue now. May be called from any thread."""

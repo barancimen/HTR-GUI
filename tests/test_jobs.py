@@ -1,10 +1,14 @@
 import asyncio
+import os
+import socket
+import subprocess
+import sys
 import threading
 import time
 
 import pytest
 
-from htr import db, gemini, imaging, jobs
+from htr import config, db, gemini, imaging, jobs, lock
 
 
 @pytest.fixture
@@ -158,6 +162,24 @@ def test_stopping_in_the_middle_loses_nothing(idle_pages, monkeypatch):
         while client.get("/api/jobs").json()["active"] and time.monotonic() < deadline:
             time.sleep(0.05)
     assert statuses() == ["done"]
+
+
+def test_second_app_leaves_the_data_folder_alone(idle_pages):
+    def start(port):
+        return subprocess.run([sys.executable, "-m", "htr"], cwd=config.ROOT, capture_output=True, text=True,
+                              timeout=60, env={**os.environ, "HTR_PORT": str(port), "HTR_HOST": "127.0.0.1"})
+    jobs.enqueue(idle_pages[:1])
+    jobs._claim(0)
+    lock.take()
+    try:
+        second = start(0)
+    finally:
+        lock.release()
+    assert (second.returncode, second.stdout) == (1, "")
+    assert second.stderr.startswith("The app is already running with the data folder")
+    assert statuses() == ["running"]
+    with socket.create_server(("127.0.0.1", 0)) as server:  # it gets as far as the port, which is taken
+        assert "already running" not in start(server.getsockname()[1]).stderr
 
 
 def test_concurrency_limit_and_change_while_running(library_client, page_ids, wait_for_jobs, monkeypatch):
