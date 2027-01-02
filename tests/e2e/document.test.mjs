@@ -99,7 +99,8 @@ test('every view has the same menu, margins and text size', async () => {
     return page.evaluate(() => {
       const main = getComputedStyle(document.querySelector('#app-main'));
       const nav = document.querySelector('#app-nav').getBoundingClientRect();
-      const control = getComputedStyle(document.querySelector('#app-main button'));
+      // Not the button inside a dropdown, which only holds its text.
+      const control = getComputedStyle(document.querySelector('#app-main :not(select) > button'));
       return [nav.left, nav.height, main.paddingLeft, main.fontSize, control.fontSize, control.paddingTop];
     });
   };

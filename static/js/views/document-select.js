@@ -14,6 +14,7 @@ export const documentOptions = (documents) => documents.map((doc) => h('option',
 }, documentLabel(doc)));
 
 // address(doc) gives the place to open when a document is chosen.
+// The button inside the select lets the stylesheet end a long name with dots.
 export function createDocumentSelect(documents, currentId, address) {
   const current = documents.find((doc) => doc.id === currentId);
   const select = h('select', {
@@ -24,7 +25,7 @@ export function createDocumentSelect(documents, currentId, address) {
       const chosen = documents.find((doc) => String(doc.id) === select.value);
       if (chosen && chosen.id !== currentId) location.hash = address(chosen);
     },
-  }, documentOptions(documents));
+  }, h('button', null, h('selectedcontent')), documentOptions(documents));
   select.value = String(currentId);
   return select;
 }
