@@ -85,7 +85,11 @@ def test_through_the_api(library_client, wait_for_jobs):
     ids = [page["id"] for page in library_client.get("/api/pages").json()["pages"]]
     answer = library_client.post("/api/transcribe", json={"page_ids": ids[:3], "batch": True}).json()
     assert answer["queued"] == 3
-    summary = wait_for_jobs()
+    wait_for_jobs()
+    # The batch itself ends a moment after its last page.
+    deadline = time.monotonic() + 30
+    while (summary := library_client.get("/api/jobs").json())["batches"] and time.monotonic() < deadline:
+        time.sleep(0.05)
     assert summary["counts"]["done"] == 3
     assert (summary["batches"], summary["batch_note"]) == ([], None)
     version = library_client.get(f"/api/pages/{ids[0]}").json()
