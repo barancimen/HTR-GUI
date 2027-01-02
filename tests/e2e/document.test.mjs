@@ -91,3 +91,21 @@ test('an open list is as wide as its box, which keeps its width', async () => {
   await filter.selectOption('');
   assert.deepEqual(page.problems, []);
 });
+
+test('every view has the same menu, margins and text size', async () => {
+  const layout = async (address, ready) => {
+    await page.goto(app.baseUrl + address);
+    await page.locator(ready).first().waitFor();
+    return page.evaluate(() => {
+      const main = getComputedStyle(document.querySelector('#app-main'));
+      const nav = document.querySelector('#app-nav').getBoundingClientRect();
+      const control = getComputedStyle(document.querySelector('#app-main button'));
+      return [nav.left, nav.height, main.paddingLeft, main.fontSize, control.fontSize, control.paddingTop];
+    });
+  };
+  const expected = await layout(`/#/doc/${doc.id}/page/1`, '.page-view button');
+  for (const [address, ready] of [
+    ['/#/', '.library-view'], [`/#/doc/${doc.id}`, '.document-view'], ['/#/search', '.search-form'],
+    ['/#/settings', '.field'], ['/#/prompt', 'textarea'],
+  ]) assert.deepEqual(await layout(address, ready), expected, address);
+});
