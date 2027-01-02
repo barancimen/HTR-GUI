@@ -45,6 +45,7 @@ before(async () => {
   const { pages } = await app.api('GET', '/pages');
   assert.ok(pages.length > SETUP.length, 'the samples hold enough pages');
   ids = pages.slice(0, SETUP.length).map((item) => item.id);
+  await prepare();
 });
 
 after(async () => {
@@ -69,7 +70,6 @@ async function prepare() {
 }
 
 test('shows the numbers and the styles, worst first', async () => {
-  await prepare();
   await open();
   const data = await overview();
   assert.match(await page.locator('.examples-summary').innerText(),
@@ -101,7 +101,9 @@ for number in range(1, 131):
 pdf.save(sys.argv[1])
 `;
 
-test('lists a hundred pages at a time, and the examples first when there are many', async () => {
+// Adds a document with 130 corrected pages, for the tests that need a long list.
+async function addLongNotebook() {
+  if ((await app.api('GET', '/documents')).some((item) => item.name === 'long-notebook.pdf')) return;
   await promisify(execFile)(path.join(root, '.venv/bin/python'),
     ['-c', LONG_PDF, path.join(app.library, 'long-notebook.pdf')]);
   const documents = await app.seed();
@@ -109,7 +111,10 @@ test('lists a hundred pages at a time, and the examples first when there are man
   const { pages } = await app.api('GET', `/pages?document_id=${long.id}&limit=200`);
   assert.equal(pages.length, 130);
   await app.api('POST', '/pages/bulk', { page_ids: pages.map((item) => item.id), status: 'corrected' });
+}
 
+test('lists a hundred pages at a time, and the examples first when there are many', async () => {
+  await addLongNotebook();
   await open();
   const rows = page.locator('.example-pages tbody tr');
   const shown = () => page.locator('.examples-shown').innerText();
@@ -140,6 +145,7 @@ test('lists a hundred pages at a time, and the examples first when there are man
 });
 
 test('selects every matching page, and keeps the selection and the length of the list while a page is open', async () => {
+  await addLongNotebook();
   await open();
   const rows = page.locator('.example-pages tbody tr');
   const selected = () => page.locator('.examples-selected').innerText();
@@ -178,6 +184,7 @@ test('selects every matching page, and keeps the selection and the length of the
 });
 
 test('loads the pages again only when the queue has changed, and leaves unchanged parts alone', async () => {
+  await addLongNotebook();
   const jobs = await app.api('GET', '/jobs');
   const first = (await overview()).pages[0].id;
   let changed = { batch: 1 };
