@@ -60,6 +60,8 @@ def in_library_order(rows: list[sqlite3.Row]) -> list[sqlite3.Row]:
 # --- Documents --------------------------------------------------------------
 
 def documents(document_id: int | None = None) -> list[dict]:
+    """queue_count and batch_count: pages that wait or are being worked on.
+    sendable_count: new pages that could be sent now."""
     where, args = ("", ()) if document_id is None else ("WHERE {} = ?", (document_id,))
     rows = db.all_rows("SELECT * FROM documents " + where.format("id"), args)
     counts: dict[int, dict] = {}
@@ -73,12 +75,24 @@ def documents(document_id: int | None = None) -> list[dict]:
     continue_at = {row["document_id"]: row["number"]
                    for condition in (where.format("document_id"), open_pages)
                    for row in db.all_rows(first.format(condition), args)}
+    page_filter = " AND p.document_id = ?" if where else ""
+    busy = {row["document_id"]: row for row in db.all_rows(
+        "SELECT p.document_id, SUM(j.batch = 0) AS queue, SUM(j.batch != 0) AS batch "
+        "FROM jobs j JOIN pages p ON p.id = j.page_id "
+        f"WHERE j.status IN ('queued', 'running'){page_filter} GROUP BY p.document_id", args)}
+    sendable = {row["document_id"]: row["n"] for row in db.all_rows(
+        "SELECT p.document_id, COUNT(*) AS n FROM pages p WHERE p.status = 'new' AND p.missing = 0 "
+        "AND p.id NOT IN (SELECT page_id FROM jobs WHERE status IN ('queued', 'running'))"
+        f"{page_filter} GROUP BY p.document_id", args)}
     return [{
         "id": row["id"], "path": row["path"], "kind": row["kind"], "name": row["name"],
         "page_count": row["page_count"], "missing": bool(row["missing"]),
         "preprocess": db.loads(row["preprocess"]),
         "counts": {"new": 0, "transcribed": 0, "corrected": 0, **counts.get(row["id"], {})},
         "continue_page_number": continue_at.get(row["id"], 1),
+        "queue_count": busy[row["id"]]["queue"] if row["id"] in busy else 0,
+        "batch_count": busy[row["id"]]["batch"] if row["id"] in busy else 0,
+        "sendable_count": sendable.get(row["id"], 0),
     } for row in sorted(rows, key=lambda row: natural_key(row["path"]))]
 
 

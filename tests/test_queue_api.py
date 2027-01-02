@@ -90,3 +90,27 @@ def test_pages_say_how_they_are_being_worked_on(api, ids):
     jobs.enqueue([ids[2]], priority=1)
     job = api.get(f"/api/pages/{ids[2]}").json()["job"]
     assert (job["status"], job["batch"], job["note"]) == ("queued", False, note)
+
+
+def test_documents_count_pages_in_the_queue_and_pages_to_send(api, ids, scans):
+    def counts():
+        documents = api.get("/api/documents").json()
+        for document in documents:
+            single = api.get(f"/api/documents/{document['id']}").json()
+            assert {key: single[key] for key in document} == document
+        return [(document["queue_count"], document["batch_count"], document["sendable_count"])
+                for document in documents]
+
+    assert counts() == [(0, 0, 3), (0, 0, 3)]
+    add_job(ids[0], "running")
+    add_job(ids[1], "queued")
+    add_job(ids[3], "queued", batch=1)
+    add_job(ids[4], "running", batch=1, sent=True)
+    add_job(ids[5], "error")  # can be sent again
+    assert counts() == [(2, 0, 1), (0, 2, 1)]
+    assert jobs.enqueue(ids) and counts() == [(3, 0, 0), (1, 2, 0)]
+    jobs.cancel_queued()
+    api.post(f"/api/pages/{ids[2]}/versions", json={"text": "typed"})
+    (scans / "notes" / "img10.png").unlink()
+    api.post("/api/library/scan")
+    assert counts() == [(1, 0, 1), (0, 1, 1)]
