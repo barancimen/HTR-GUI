@@ -78,7 +78,7 @@ export async function mount(container) {
         h('div', null, h('dt', null, 'Transcribed'), totals.transcribed),
         h('div', null, h('dt', null, 'Corrected'), totals.corrected))),
     credential.configured ? null : h('p', { class: 'credential-notice' },
-      'Transcription needs a Google API key. ', h('a', { href: '#/settings' }, 'Add a key in the settings'), '.'),
+      'Transcription needs a Gemini API key. ', h('a', { href: '#/settings' }, 'Add a key in the settings'), '.'),
     resume,
     h('div', { class: 'library-actions' },
       transcribeAllButton, batchChoice.element, nextReviewButton, ' ', nextUncertainButton, ' ', exportButton),
