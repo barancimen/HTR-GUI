@@ -510,6 +510,9 @@ def test_search(api, ids):
     # The emoji counts as two, as it does in JavaScript.
     assert result["matches"][1]["spans"] == [[0, 5], [9, 14]]
     assert api.get("/api/search?q=hello&case=1").json()["total"] == 1
+    # An accent that was typed as a character of its own is found as well.
+    add(api, ids[2], "caf\u00e9")
+    assert api.get("/api/search", params={"q": "cafe\u0301"}).json()["total"] == 1
     limited = api.get("/api/search?q=hello&limit=1").json()
     assert (limited["total"], limited["truncated"], len(limited["matches"])) == (3, True, 1)
     assert api.get("/api/search", params={"q": defaults.UNCERTAIN_REGEX}).json()["total"] == 1

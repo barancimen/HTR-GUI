@@ -19,6 +19,7 @@ MARKS = defaults.UNCERTAIN_REGEX
     ("```\na\n```\nmid\n```\nb\n```", "```\na\n```\nmid\n```\nb\n```"),
     ("```python\nx\n```", "```python\nx\n```"),
     ("a   b {?c?}", "a   b {?c?}"),
+    ("cafe\u0301", "caf\u00e9"),
 ])
 def test_clean_model_output(raw, expected):
     assert textops.clean_model_output(raw) == expected
@@ -142,6 +143,7 @@ def test_offsets_count_as_in_javascript():
     ("\n\na \t b  \r\nc\n", "a b\nc", 0.0),
     ("[Illustration: a cat | f.pdf | p. 3]", "[Illustration: a cat]", 0.0),
     ("fëte", "fête", 0.25),
+    ("cafe\u0301", "caf\u00e9", 0.0),
 ])
 def test_cer(hyp, ref, expected):
     assert textops.cer(hyp, ref, MARKS) == expected

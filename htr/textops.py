@@ -3,6 +3,7 @@
 import difflib
 import hashlib
 import re
+import unicodedata
 
 from rapidfuzz.distance import Levenshtein
 
@@ -38,7 +39,7 @@ def _strip_line_ends(text: str) -> str:
 
 def clean_model_output(text: str) -> str:
     """Remove what the model puts around a transcription, but no content."""
-    text = _strip_line_ends(_unify_newlines(text))
+    text = unicodedata.normalize("NFC", _strip_line_ends(_unify_newlines(text)))
     fenced = _FENCED.fullmatch(text)
     if fenced:
         inner = fenced.group(1) or ""
@@ -115,7 +116,7 @@ def cer(hypothesis: str, reference: str, pattern: str) -> float:
     if answer is None:
         if len(_CER_ANSWERS) >= _CER_ANSWERS_LIMIT:
             _CER_ANSWERS.clear()
-        texts = [_unify_newlines(text) for text in (hypothesis, reference)]
+        texts = [unicodedata.normalize("NFC", _unify_newlines(text)) for text in (hypothesis, reference)]
         try:
             texts = strip_uncertain(texts, pattern)
         except patterns.TooSlow:

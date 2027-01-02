@@ -8,6 +8,7 @@ import json
 import logging
 import re
 import sqlite3
+import unicodedata
 
 from . import batch, db, patterns, services, textops
 from .errors import UserError, not_found
@@ -322,7 +323,8 @@ def search(query: str, case_sensitive: bool, limit: int) -> dict:
         "d.name AS document_name FROM pages p JOIN documents d ON d.id = p.document_id "
         "JOIN versions v ON v.id = p.current_version_id"))
     try:
-        total, found = patterns.search(query, case_sensitive, [row["text"] for row in rows], limit)
+        total, found = patterns.search(unicodedata.normalize("NFC", query), case_sensitive,
+                                       [row["text"] for row in rows], limit)
     except patterns.InvalidPattern as error:
         raise UserError(f"The search pattern is not valid: {error}.") from None
     except patterns.TooSlow:
