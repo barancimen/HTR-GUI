@@ -1,5 +1,7 @@
 import io
 import os
+import threading
+import time
 from concurrent.futures import ThreadPoolExecutor
 
 import cv2
@@ -676,6 +678,65 @@ def test_render_original(scan, tmp_path):
 def test_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError):
         imaging.render_original(tmp_path / "no.png", 0, cache_dir=tmp_path)
+
+
+def cache_file(cache, name, size, days):
+    path = cache / name[:2] / name
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(bytes(size))
+    os.utime(path, (time.time() - days * 86400,) * 2)
+    return path
+
+
+def test_prune_cache_deletes_the_oldest_files(tmp_path):
+    cache = tmp_path / "cache"
+    old, middle, new = (cache_file(cache, digit * 64 + ".jpg", 100, days)
+                        for digit, days in (("a", 9), ("b", 5), ("0", 1)))
+    abandoned = cache_file(cache, "tmpab12cd_9.tmp", 10, 2)
+    abandoned = abandoned.rename(old.parent / abandoned.name)
+    writing = cache_file(cache, "tmpab12cd_8.tmp", 10, 0)
+    writing = writing.rename(old.parent / writing.name)
+    outside = tmp_path / ("c" * 64 + ".jpg")
+    outside.write_bytes(bytes(1000))
+    (cache / "cc").symlink_to(tmp_path)
+    foreign = [cache_file(cache, name, 1000, 99) for name in (
+        "aa-notes.jpg", "b" * 63 + ".jpg", "a" * 64 + ".png")]
+    wrong_folder = cache / "aa" / ("d" * 64 + ".jpg")
+    wrong_folder.write_bytes(bytes(1000))
+
+    imaging.prune_cache(cache, 300)
+    assert old.exists() and not abandoned.exists() and writing.exists()
+    imaging.prune_cache(cache, 250)
+    assert not old.exists() and middle.exists() and new.exists()
+    imaging.prune_cache(cache, 0)
+    assert not middle.exists() and not new.exists()
+    assert all(path.exists() for path in (*foreign, outside, wrong_folder))
+    imaging.prune_cache(tmp_path / "nothing here", 0)
+
+
+def test_used_cache_file_counts_as_new(scan, tmp_path):
+    cache = tmp_path / "cache"
+    data = imaging.render_processed(scan, 0, None, cache_dir=cache)
+    (path,) = cache.rglob("*.jpg")
+    for days, refreshed in ((0.5, False), (3, True)):
+        before = time.time() - days * 86400
+        os.utime(path, (before, before))
+        assert imaging.render_processed(scan, 0, None, cache_dir=cache) == data
+        assert (path.stat().st_mtime > before + 1) == refreshed
+
+
+@pytest.mark.parametrize("value, left", [("", 1), ("0", 0), ("many", 1)])
+def test_cache_is_pruned_at_the_start(folders, monkeypatch, value, left):
+    from fastapi.testclient import TestClient
+    from htr.app import create_app
+    monkeypatch.setenv("HTR_CACHE_GB", value)
+    cache = folders["data"] / "cache"
+    cache_file(cache, "a" * 64 + ".jpg", 100, 1)
+    with TestClient(create_app()):
+        for thread in threading.enumerate():
+            if thread.name == "prune-cache":
+                thread.join()
+    assert len(list(cache.rglob("*.jpg"))) == left
 
 
 # --- The image in the browser -----------------------------------------------

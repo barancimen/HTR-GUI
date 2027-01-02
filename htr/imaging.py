@@ -8,7 +8,9 @@ import os
 import re
 import tempfile
 import threading
+import time
 from collections import OrderedDict
+from contextlib import suppress
 from pathlib import Path
 
 import cv2
@@ -501,6 +503,57 @@ def encode_jpeg(img: np.ndarray, quality: int = 90) -> bytes:
     return data.tobytes()
 
 
+_DAY = 24 * 60 * 60
+_CACHE_FOLDER = re.compile(r"[0-9a-f]{2}")
+_CACHE_FILE = re.compile(r"[0-9a-f]{64}\.jpg")
+_CACHE_LEFTOVER = re.compile(r"tmp[a-z0-9_]{8}\.tmp")
+
+
+def prune_cache(cache_dir: Path, limit: int) -> None:
+    """Delete the files that were not used for the longest time until the rest
+    has at most `limit` bytes, and what an interrupted write left behind. Files
+    that the cache did not make stay."""
+    files = []
+    for folder in _entries(cache_dir):
+        if not (_CACHE_FOLDER.fullmatch(folder.name) and folder.is_dir(follow_symlinks=False)):
+            continue
+        for entry in _entries(folder.path):
+            leftover = _CACHE_LEFTOVER.fullmatch(entry.name)
+            if not leftover and not (_CACHE_FILE.fullmatch(entry.name) and entry.name[:2] == folder.name):
+                continue
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                stat = entry.stat(follow_symlinks=False)
+            except OSError:
+                continue
+            if not leftover:
+                files.append((stat.st_mtime, stat.st_size, entry.path))
+            elif time.time() - stat.st_mtime > _DAY:  # a newer one may still be written
+                _delete(entry.path)
+    total = sum(size for _, size, _ in files)
+    for _, size, path in sorted(files):
+        if total <= limit:
+            break
+        _delete(path)
+        total -= size
+
+
+def _entries(folder) -> list[os.DirEntry]:
+    try:
+        with os.scandir(folder) as entries:
+            return list(entries)
+    except OSError:
+        return []
+
+
+def _delete(path: str) -> None:
+    try:
+        os.unlink(path)
+    except OSError as error:
+        log.warning("Could not delete a file from the image cache: %s", error)
+
+
 def image_tag(path: Path, page_index: int, **options) -> str:
     """Changes whenever the file or the options do. Reads nothing but the
     file's size and time, so it never waits for a page that is being rendered."""
@@ -517,9 +570,15 @@ def _cached(cache_dir: Path | None, path: Path, key: dict, render) -> bytes:
     name = hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()
     target = Path(cache_dir) / name[:2] / f"{name}.jpg"
     try:
-        return target.read_bytes()
+        data = target.read_bytes()
     except OSError:
-        pass
+        data = None
+    if data is not None:
+        # The modification time says when the file was last used, to the day.
+        with suppress(OSError):
+            if time.time() - target.stat().st_mtime > _DAY:
+                os.utime(target)
+        return data
     data = render()
     # Another request may be writing the same file, so each writes its own
     # temporary file and the finished one is moved into place.

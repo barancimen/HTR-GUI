@@ -6,6 +6,8 @@ work never blocks the event loop.
 
 import json
 import logging
+import os
+import threading
 from contextlib import asynccontextmanager
 from typing import Annotated, Any, Literal
 from urllib.parse import quote
@@ -25,6 +27,7 @@ api = APIRouter(prefix="/api")
 
 NO_CACHE = {"Cache-Control": "no-cache"}
 THUMB_SIDE = 320
+DEFAULT_CACHE_GB = 5
 
 Limit = Annotated[int, Query(ge=0, le=100_000)]
 Offset = Annotated[int, Query(ge=0)]
@@ -428,9 +431,21 @@ def _validation_message(error: RequestValidationError) -> str:
     return f'The value of "{".".join(place)}" cannot be used: {first["msg"]}.'
 
 
+def _cache_limit() -> int:
+    """The size in bytes to which the image cache is cut at every start."""
+    value = os.environ.get("HTR_CACHE_GB", "")
+    try:
+        return max(0, int(float(value or DEFAULT_CACHE_GB) * 1e9))
+    except (ValueError, OverflowError):
+        log.warning("HTR_CACHE_GB is not a number: %s. The limit is %s GB.", value, DEFAULT_CACHE_GB)
+        return DEFAULT_CACHE_GB * 10 ** 9
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     db.init()
+    threading.Thread(target=imaging.prune_cache, args=(config.cache_dir(), _cache_limit()),
+                     name="prune-cache", daemon=True).start()
     await jobs.runner.start()
     yield
     await jobs.runner.stop()
