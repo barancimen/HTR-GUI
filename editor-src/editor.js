@@ -170,7 +170,7 @@ export function createEditor({ parent, doc = '', uncertainRegex = '', onChange, 
     view.dispatch({
       changes: { from: 0, to: current.length, insert: next },
       selection: EditorSelection.cursor(0),
-      effects: [undoHistory.reconfigure([]), EditorView.scrollIntoView(0, { y: 'start' })],
+      effects: [undoHistory.reconfigure([]), EditorView.scrollIntoView(0, { y: 'start', yMargin: 50 })],
       annotations: fromOutside.of(true),
     });
     view.dispatch({ effects: undoHistory.reconfigure(history()) });
