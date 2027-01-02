@@ -10,7 +10,7 @@ import re
 import sqlite3
 import unicodedata
 
-from . import batch, db, patterns, services, textops
+from . import batch, db, jobs, patterns, services, textops
 from .errors import UserError, not_found
 from .library import natural_key
 
@@ -345,15 +345,21 @@ def prompts() -> dict:
 
 
 def jobs_summary() -> dict:
-    counts = {"queued": 0, "running": 0, "done": 0, "error": 0, "cancelled": 0}
-    counts.update((row["status"], row["n"]) for row in db.all_rows(
-        "SELECT status, COUNT(*) AS n FROM jobs GROUP BY status"))
+    """The queue. Pages in batches are counted apart from the others. A page
+    counts as failed only while its latest job is the one that failed."""
+    counts = {"queued": 0, "running": 0, "batch": 0, "done": 0, "error": 0, "cancelled": 0}
+    for row in db.all_rows("SELECT status, batch, COUNT(*) AS n FROM jobs WHERE status != 'error' "
+                           "GROUP BY status, batch"):
+        waiting = row["status"] in ("queued", "running")
+        counts["batch" if waiting and row["batch"] else row["status"]] += row["n"]
     source = ("FROM jobs j JOIN pages p ON p.id = j.page_id "
               "JOIN documents d ON d.id = p.document_id WHERE j.status = ")
+    failed = f"{source} 'error' AND j.id = (SELECT MAX(id) FROM jobs WHERE page_id = j.page_id)"
+    counts["error"] = db.one_row(f"SELECT COUNT(*) {failed}")[0]
     running = db.all_rows("SELECT j.id, j.page_id, d.name AS document_name, p.page_number, "
-                          f"j.started_at {source} 'running' AND j.batch_id IS NULL ORDER BY j.id")
+                          f"j.started_at {source} 'running' AND j.batch = 0 ORDER BY j.id")
     errors = db.all_rows("SELECT j.id, j.page_id, d.name AS document_name, p.page_number, j.error, "
-                         f"j.finished_at {source} 'error' ORDER BY j.finished_at DESC, j.id DESC LIMIT 100")
-    return {"counts": counts, "active": counts["queued"] + counts["running"] > 0,
+                         f"j.finished_at {failed} ORDER BY j.finished_at DESC, j.id DESC LIMIT 100")
+    return {"counts": counts, "active": counts["queued"] + counts["running"] + counts["batch"] > 0,
             "running": [dict(row) for row in running], "errors": [dict(row) for row in errors],
-            **batch.summary()}
+            "pause_note": jobs.pause_note(), **batch.summary()}
