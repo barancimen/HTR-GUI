@@ -3,9 +3,11 @@
 import { h } from '../dom.js';
 
 // Builds the control for one entry and returns
-//   { key, node, read(), write(value) }
+//   { key, node, read(), draft(), write(value) }
 // read() returns the value in the type the server expects and throws an
 // Error with a readable message when the control holds something else.
+// draft() returns what the control holds even when read() would refuse it,
+// and undefined when a number field holds no number.
 // With slider, numbers get a range input next to the number input, and
 // read() also refuses an empty value or one outside the range.
 export function createField(entry, { value, defaultValue, idPrefix = 'setting', slider = false }) {
@@ -32,7 +34,7 @@ export function createField(entry, { value, defaultValue, idPrefix = 'setting', 
     helpId && h('p', { id: helpId, class: 'help' }, entry.help));
   node.addEventListener('input', showDefault);
   write(value);
-  return { key: entry.key, node, read: control.read, write };
+  return { key: entry.key, node, read: control.read, draft: control.draft ?? control.read, write };
 }
 
 function makeControl(entry, attrs, slider) {
@@ -62,11 +64,16 @@ function makeNumber(entry, attrs, slider) {
     range.addEventListener('input', () => { input.value = range.value; });
     input.addEventListener('input', () => { if (input.value !== '') range.value = input.value; });
   }
+  const draft = () => {
+    if (input.validity.badInput) return undefined;
+    return input.value === '' ? null : Number(input.value);
+  };
   return {
+    draft,
     nodes: range ? [range, ' ', input] : [input],
     read() {
-      if (input.validity.badInput) throw new Error(`"${entry.label}" must be a number.`);
-      const value = input.value === '' ? null : Number(input.value);
+      const value = draft();
+      if (value === undefined) throw new Error(`"${entry.label}" must be a number.`);
       if (slider && (value === null || value < entry.min || value > entry.max)) {
         throw new Error(`"${entry.label}" must be a number between ${entry.min} and ${entry.max}.`);
       }

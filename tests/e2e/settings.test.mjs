@@ -50,3 +50,61 @@ test('every type of control can be changed and saved', async () => {
   await submit('.settings-general', 'Nothing was changed');
   assert.deepEqual(page.problems, []);
 });
+
+async function reopen() {
+  await page.click('#app-nav [data-route=search]');
+  await page.waitForSelector('#search-pattern');
+  await page.click('#app-nav [data-route=settings]');
+  await page.waitForSelector('.settings-image form');
+}
+const unsaved = (section) => page.locator(`${section} .unsaved-changes`).innerText();
+
+test('unsaved changes come back and can be discarded', async () => {
+  const before = await values();
+  await page.fill('#setting-model', 'a-draft-model');
+  await page.fill('#setting-concurrency', '3');
+  assert.match(await unsaved('.settings-general'), /^There are unsaved changes\. ?Discard them$/);
+  assert.equal(await unsaved('.settings-image'), '');
+  await page.fill('#image-gamma', '999'); // outside the range
+  await reopen();
+  assert.equal(await page.inputValue('#setting-model'), 'a-draft-model');
+  assert.equal(await page.inputValue('#setting-concurrency'), '3');
+  assert.equal(await page.inputValue('#image-gamma'), '999');
+  assert.match(await unsaved('.settings-image'), /unsaved/);
+  assert.deepEqual(await values(), before);
+
+  await page.locator('.settings-image .discard-changes').click();
+  assert.equal(await page.inputValue('#image-gamma'), String(before.preprocess.gamma));
+  assert.equal(await unsaved('.settings-image'), '');
+  await submit('.settings-general', 'were saved');
+  assert.equal(await unsaved('.settings-general'), '');
+  await reopen();
+  assert.equal(await unsaved('.settings-general'), '');
+  assert.equal(await unsaved('.settings-image'), '');
+  assert.equal(await page.inputValue('#setting-model'), 'a-draft-model');
+  assert.equal(await page.inputValue('#setting-concurrency'), '3');
+  assert.deepEqual(page.problems, []);
+});
+
+test('coming back during a save shows what was saved', async () => {
+  let release;
+  const held = new Promise((resolve) => { release = resolve; });
+  await page.route('**/api/settings', async (route) => {
+    if (route.request().method() === 'PUT') await held;
+    await route.continue();
+  });
+  await page.fill('#setting-model', 'slow-model');
+  const request = page.waitForRequest((candidate) => candidate.method() === 'PUT');
+  await page.click('.settings-general .settings-form button[type=submit]');
+  await request;
+  await page.evaluate(() => { document.querySelector('.settings-view').dataset.old = ''; });
+  await page.click('#app-nav [data-route=search]');
+  await page.click('#app-nav [data-route=settings]');
+  await page.waitForTimeout(400);
+  release();
+  await page.waitForSelector('.settings-view:not([data-old]) .settings-image form');
+  assert.equal(await page.inputValue('#setting-model'), 'slow-model');
+  assert.equal(await unsaved('.settings-general'), '');
+  await page.unroute('**/api/settings');
+  assert.deepEqual(page.problems, []);
+});

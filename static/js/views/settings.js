@@ -1,8 +1,9 @@
-// The settings: the Google credential, the general settings and the default
+// The settings: the Gemini API key, the general settings and the default
 // image settings.
 
 import { get, post, put } from '../api.js';
 import { clear, h } from '../dom.js';
+import { recall, remember } from '../storage.js';
 import { createField } from './fields.js';
 
 const CREDENTIAL_TEXT = {
@@ -29,6 +30,9 @@ const IMAGE_GROUPS = [
   ['Black and white', ['binarize', 'binarize_block', 'binarize_c']],
 ];
 
+// A save that is still running decides whether its changes are kept as a draft.
+let saving = Promise.resolve();
+
 export async function mount(container) {
   const [settings, credential] = await Promise.all([get('/settings'), get('/credential')]);
   container.classList.add('settings-view');
@@ -37,6 +41,7 @@ export async function mount(container) {
     h('div', { class: 'settings-columns' },
       h('div', null, credentialSection(credential), generalSection(settings)),
       imageSection(settings)));
+  return () => saving;
 }
 
 // --- Google credential ------------------------------------------------------
@@ -126,18 +131,46 @@ function imageSection(settings) {
 }
 
 // A form with one control per entry of spec. save gets the changed values
-// and returns all values as the server stored them.
+// and returns all values as the server stored them. Changes that are not saved
+// are kept in this browser, so that they are there again after another view.
 function settingsForm({ spec, groups, values, defaults, idPrefix, slider, defaultsMessage, save }) {
+  const draftKey = `htr.${idPrefix}-draft`;
   let stored = values;
   const message = createMessage();
   const button = h('button', { type: 'submit', class: 'primary' }, 'Save');
   const fields = spec.map((entry) => createField(entry, {
     value: values[entry.key], defaultValue: defaults[entry.key], idPrefix, slider,
   }));
+  const unsaved = h('span', { class: 'unsaved-changes' },
+    h('span', { role: 'status' }), ' ',
+    h('button', { type: 'button', class: 'discard-changes', onclick: discard }, 'Discard them'));
+
+  function update() {
+    const changed = fields.filter((field) => field.draft() !== stored[field.key]);
+    unsaved.firstChild.textContent = changed.length ? 'There are unsaved changes.' : '';
+    unsaved.lastChild.hidden = !changed.length;
+    remember(draftKey, changed.length
+      ? JSON.stringify(Object.fromEntries(changed.map((field) => [field.key, field.draft()]))) : null);
+  }
+
+  function restoreDraft() {
+    let draft = null;
+    try { draft = JSON.parse(recall(draftKey)); } catch (error) { /* unreadable */ }
+    for (const field of fields) {
+      if (draft && field.key in draft) field.write(draft[field.key]);
+    }
+  }
+
+  function discard() {
+    for (const field of fields) field.write(stored[field.key]);
+    message.info('');
+    update();
+    button.focus();
+  }
 
   function submit(event) {
     event.preventDefault();
-    message.run(button, async () => {
+    const running = message.run(button, async () => {
       const changes = {};
       for (const field of fields) {
         const value = field.read();
@@ -150,20 +183,25 @@ function settingsForm({ spec, groups, values, defaults, idPrefix, slider, defaul
       for (const field of fields) {
         if (field.key in changes && isUnchanged(field, changes[field.key])) field.write(stored[field.key]);
       }
+      update();
       return 'The settings were saved.';
     });
+    saving = Promise.all([saving, running]);
   }
 
   function fillDefaults() {
     for (const field of fields) field.write(defaults[field.key]);
     message.info(defaultsMessage);
+    update();
   }
 
+  restoreDraft();
+  update();
   // The server checks the values, so its messages are the ones to show.
-  return h('form', { class: 'settings-form', novalidate: true, onsubmit: submit },
+  return h('form', { class: 'settings-form', novalidate: true, onsubmit: submit, oninput: update },
     groupFields(fields, groups),
     h('p', { class: 'actions' }, button, ' ',
-      h('button', { type: 'button', onclick: fillDefaults }, 'Put back the defaults')),
+      h('button', { type: 'button', onclick: fillDefaults }, 'Put back the defaults'), ' ', unsaved),
     message.node);
 }
 
