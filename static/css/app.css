@@ -143,6 +143,22 @@ tbody tr:hover, tbody tr:has(.select-page:checked) { background: var(--soft); }
 tbody tr:last-child > * { border-bottom: none; }
 .documents-table tr > :nth-child(n+3):nth-child(-n+6),
 .style-table tr > :not(:first-child), .page-error-rate { text-align: right; }
+/* The headers sort the table and the names choose a style, so they are buttons
+   that look like the text of a table. */
+.style-table { width: auto; min-width: min(100%, 48rem); }
+.style-table button, .style-table button:hover:enabled {
+  padding: 0; border: none; background: none; color: inherit; font: inherit; letter-spacing: inherit;
+  font-variant-caps: inherit; text-align: inherit;
+}
+.style-table button:hover { text-decoration: underline; text-underline-offset: 3px; }
+.style-table thead button::after { content: '\25BC' / ''; display: inline-block; width: 1.3em; font-size: .7em; text-align: right; visibility: hidden; }
+.style-table [aria-sort] { font-weight: bold; }
+.style-table [aria-sort] button::after { visibility: visible; }
+.style-table [aria-sort=ascending] button::after { content: '\25B2' / ''; }
+.style-table tbody > tr > td { padding-right: calc(12px + .91em); }
+.style-table tbody > tr > td:last-child { padding-right: .91em; }
+.style-table .choose-style { text-decoration: underline; text-underline-offset: 3px; }
+.style-table tr:has([aria-pressed=true]) { background: var(--wash); }
 .jobs-counts :is(th,td) { width: 20%; text-align: center; padding-inline: 4px; }
 .jobs-counts td { font-size: 1.4rem; }
 .document-name, .page-link { font-weight: bold; }
@@ -252,6 +268,7 @@ details[open] { padding-bottom: 12px; }
 
 @media (max-width: 1100px) {
   table:not(.jobs-counts) { display: block; overflow: auto; overflow-wrap: normal; }
+  table.style-table { width: fit-content; min-width: 0; }
 }
 @media (max-width: 760px) {
   #app-nav { justify-content: space-between; column-gap: 8px; }
