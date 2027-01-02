@@ -6,6 +6,7 @@
 
 import { put } from '../../api.js';
 import { recall, remember } from '../../storage.js';
+import { withoutLabels } from '/static/vendor/editor.js';
 
 const DELAY = 1000;
 const draftKey = (versionId) => `htr.draft.${versionId}`;
@@ -79,10 +80,6 @@ export function createSaver({ versionId, stored, onState, onSaved }) {
     },
   };
 }
-
-const withoutLabels = (text) => text.replace(
-  /\[[ \t]*Illustration[ \t]*:([^|\]\n]*)(?:\|[^\n]*?\|[ \t]*p\.[ \t]*\d+[ \t]*)?\]/gi,
-  (match, description) => `[Illustration: ${description.trim() || 'unknown'}]`);
 
 // Returns the text that was typed into this version but never stored, or
 // null. conflict is true when the version was changed after that.

@@ -55,6 +55,24 @@ const tests = {
     assert.deepEqual(await texts('.cm-illustration'), labels);
   },
 
+  async 'reads labels as the server does'() {
+    // The same cases are in tests/test_textops.py.
+    await load('[Illustration: a | b] see the table | p. 5]');
+    assert.deepEqual(await texts('.cm-illustration'), ['[Illustration: a | b]']);
+    const unlabel = (text) => page.evaluate(async (given) => {
+      const { withoutLabels } = await import('/static/vendor/editor.js');
+      return withoutLabels(given);
+    }, text);
+    for (const [text, expected] of [
+      ['[illustration:a sign [STOP] on a pole | scan [1].pdf | p. 3] x', '[Illustration: a sign [STOP] on a pole] x'],
+      ['[Illustration: | old.pdf | p. 3]', '[Illustration: unknown]'],
+      ['[Illustration: a cat | a dog [b] | c]', '[Illustration: a cat / a dog [b] / c]'],
+      ['[Illustration: a | x] [Illustration: b | f.pdf | p. 1]', '[Illustration: a / x] [Illustration: b]'],
+      ['[Illustration: a | b] see the table | p. 5]', '[Illustration: a / b] see the table | p. 5]'],
+      ['[Illustration: not closed\nnext]', '[Illustration: not closed\nnext]'],
+    ]) assert.equal(await unlabel(text), expected);
+  },
+
   async 'changes the pattern and survives bad ones'() {
     await load('a {?one?} b <<two>> c');
     for (const [pattern, expected] of [

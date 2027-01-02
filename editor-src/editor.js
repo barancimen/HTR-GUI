@@ -12,16 +12,9 @@ import { classHighlighter } from '@lezer/highlight';
 import { compilePattern, findMatches, highlightMatches, unwrapMatch } from './marks.js';
 import { continueList, hangingIndent } from './lists.js';
 import { minimalChanges } from './changes.js';
+import { ILLUSTRATION } from './labels.js';
 
-// The same labels that htr/textops.py recognises: "[Illustration: a bicycle]"
-// and "[Illustration: a bicycle | notebook.pdf | p. 12]", where the file name
-// may contain "]".
-const LABEL_START = String.raw`\[[ \t]*Illustration[ \t]*:`;
-const ILLUSTRATION = new RegExp(
-  LABEL_START + String.raw`(?:\[[^\[\]|\n]*\]|[^\]|\n])*`
-  + String.raw`(?:\|(?:(?!${LABEL_START})[^\n])*?\|[ \t]*p\.[ \t]*\d+[ \t]*\]|(?:\|[^\]\n]*)?\])`,
-  'gi',
-);
+export { withoutLabels } from './labels.js';
 
 // Marks a change made by setValue, which must not reach onChange.
 const fromOutside = Annotation.define();
