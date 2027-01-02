@@ -141,6 +141,15 @@ def connect() -> sqlite3.Connection:
     return conn
 
 
+def checkpoint() -> None:
+    """Move all work into the main file. Until then the latest changes are in
+    the file next to it, and a copy of the main file alone would lack them."""
+    try:
+        connect().execute("PRAGMA wal_checkpoint(TRUNCATE)")
+    except sqlite3.Error:
+        pass  # nothing is lost: the other file is read at the next start
+
+
 @contextmanager
 def tx() -> Iterator[sqlite3.Connection]:
     """A write transaction. A nested call joins the outer transaction."""

@@ -1,5 +1,6 @@
 import io
 import json
+import sqlite3
 import time
 
 import numpy as np
@@ -750,3 +751,14 @@ def test_upload_refuses_bad_names(api, folders, tmp_path):
     (folders["library"] / "link").unlink()
     refused(upload(api, ("a.png", png), folder="book.pdf"))  # a file, not a folder
     assert files() == before
+
+
+def test_stopping_moves_all_work_into_the_main_file(scans, folders, tmp_path):
+    from fastapi.testclient import TestClient
+    from htr.app import create_app
+    with TestClient(create_app()) as api:
+        assert api.post("/api/library/scan").status_code == 200
+    copy = tmp_path / "copy.sqlite3"
+    copy.write_bytes((folders["data"] / "htr.sqlite3").read_bytes())
+    with sqlite3.connect(copy) as conn:
+        assert conn.execute("SELECT COUNT(*) FROM pages").fetchone()[0] == 6

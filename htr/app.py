@@ -460,6 +460,7 @@ async def _lifespan(app: FastAPI):
     await jobs.runner.start()
     yield
     await jobs.runner.stop()
+    db.checkpoint()
 
 
 def create_app() -> FastAPI:
