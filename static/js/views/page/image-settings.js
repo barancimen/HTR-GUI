@@ -137,19 +137,28 @@ export function createImageSettings(ctx, { onPreview, onReset }) {
     return button;
   }
 
+  // The values for more pages than this one. A page that was turned on its own
+  // must not turn the others, so the rotation only counts when it was changed
+  // here. Otherwise the one in base stays.
+  const valuesForAll = (base) => (
+    'rotate' in changes() ? values : { ...values, rotate: base.rotate });
+
   const savePage = saveButton('save-page-settings', 'Save for this page', async () => {
     const { document, global } = ctx.detail.preprocess;
     await patch(`/pages/${ctx.id}`, { preprocess: difference(values, { ...global, ...document }) });
     return 'The image settings are saved for this page.';
   });
   const saveDocument = saveButton('save-document-settings', 'Save for the whole document', async () => {
+    const { page, document, global } = ctx.detail.preprocess;
+    const turned = 'rotate' in changes();
     await patch(`/documents/${ctx.detail.document.id}`,
-      { preprocess: difference(values, ctx.detail.preprocess.global) });
-    await patch(`/pages/${ctx.id}`, { preprocess: null });
+      { preprocess: difference(valuesForAll({ ...global, ...document }), global) });
+    const own = !turned && page && 'rotate' in page ? { rotate: page.rotate } : null;
+    await patch(`/pages/${ctx.id}`, { preprocess: own });
     return 'The image settings are saved for the whole document. Pages with their own settings keep them.';
   });
   const saveDefault = saveButton('save-default-settings', 'Save as the default for all documents', async () => {
-    await put('/settings', { preprocess: values });
+    await put('/settings', { preprocess: valuesForAll(ctx.detail.preprocess.global) });
     return 'The image settings are saved as the default. Documents and pages with their own '
       + 'settings keep them.';
   });
