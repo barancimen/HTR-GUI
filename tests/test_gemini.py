@@ -292,11 +292,43 @@ def test_unexpected_exception(stub):
     assert "ValueError" in str(failure())
 
 
+@pytest.mark.parametrize("error, account", [
+    (api_error(429), True), (api_error(401), True), (api_error(402), True), (api_error(403), True),
+    (api_error(400, "API key not valid."), True), (httpx.ConnectError("x"), True),
+    (httpx.ConnectTimeout("x"), True), (api_error(400), False), (api_error(404), False),
+    (api_error(503), False), (httpx.ReadTimeout("x"), False), (httpx.ReadError("x"), False),
+], ids=repr)
+def test_errors_that_every_page_would_get(stub, error, account):
+    stub.outcomes = [error]
+    assert failure(max_retries=0).account is account
+
+
+def test_missing_connection_is_not_called_a_slow_answer(stub):
+    stub.outcomes = [httpx.ConnectTimeout("x")]
+    assert "could not be reached" in str(failure(max_retries=0))
+
+
+def test_full_disk_is_not_called_a_connection_problem(stub):
+    stub.outcomes = [OSError(28, "No space left on device")]
+    error = failure()
+    assert "No space left on device" in str(error) and "internet" not in str(error)
+    assert not error.retryable
+
+
 # --- Credentials
 
 def test_no_credential():
     assert gemini.credential_status() == {"configured": False, "source": None}
-    assert "No Gemini API key" in str(failure())
+    error = failure()
+    assert "No Gemini API key" in str(error) and error.account
+
+
+def test_client_reads_the_env_file_itself(env_file, monkeypatch):
+    with pytest.raises(gemini.GeminiError, match="No Gemini API key"):
+        gemini._get_client()
+    env_file.write_text("GEMINI_API_KEY=inside\n")
+    monkeypatch.setattr(gemini.genai, "Client", lambda **kwargs: kwargs["api_key"])
+    assert gemini._get_client() == "inside"
 
 
 def test_credential_sources(env_file):
@@ -391,4 +423,5 @@ def test_client_is_reused_until_the_key_changes(stub):
     assert [c["api_key"] for c in stub.clients] == [KEY, "newkey"]
     os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "true"
     run()
-    assert stub.clients[2] == {}
+    assert [c["http_options"].timeout for c in stub.clients] == [60_000] * 3
+    assert set(stub.clients[2]) == {"http_options"}

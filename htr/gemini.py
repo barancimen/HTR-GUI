@@ -9,6 +9,8 @@ import hashlib
 import os
 import random
 import re
+import socket
+import ssl
 import threading
 from dataclasses import dataclass, field
 
@@ -27,9 +29,15 @@ except ImportError:
 
 _HTTP_LIBS = tuple(lib for lib in (httpx, httpx2) if lib is not None)
 _TIMEOUT_ERRORS = (TimeoutError, *(lib.TimeoutException for lib in _HTTP_LIBS))
-_CONNECTION_ERRORS = (OSError, auth_exceptions.TransportError,
+# No connection could be made at all, so the next page would fail as well.
+_NO_CONNECTION_ERRORS = (ConnectionRefusedError, socket.gaierror, auth_exceptions.TransportError,
+                         *(error for lib in _HTTP_LIBS
+                           for error in (lib.ConnectError, lib.ConnectTimeout, lib.ProxyError)))
+_CONNECTION_ERRORS = (*_NO_CONNECTION_ERRORS, ConnectionError, ssl.SSLError,
                       *(lib.TransportError for lib in _HTTP_LIBS))
 
+# For calls that set no timeout themselves. The SDK would wait for ever.
+DEFAULT_TIMEOUT_MS = 60_000
 RETRYABLE_CODES = {408, 429, 500, 502, 503, 504, 529}
 MAX_BACKOFF_S = 60.0
 # When Google asks for a longer wait than this, give up instead of blocking
@@ -67,9 +75,13 @@ class TranscriptionResult:
 
 
 class GeminiError(Exception):
-    def __init__(self, message: str, retryable: bool = False):
+    """retryable: the same request may work later. account: the cause is the key,
+    the account or the connection, so every other page would fail as well."""
+
+    def __init__(self, message: str, retryable: bool = False, account: bool = False):
         super().__init__(message)
         self.retryable = retryable
+        self.account = account
 
 
 # --- Credentials ------------------------------------------------------------
@@ -159,15 +171,19 @@ def _get_client():
     """The shared client, rebuilt when the key or the Vertex settings change."""
     global _client, _client_key
     with _lock:
+        _load_env()
         vertex = _uses_vertex()
         name = _key_name()
+        if not vertex and name is None:
+            raise GeminiError("No Gemini API key is configured. Add one on the settings "
+                              "page, or put GEMINI_API_KEY in the .env file.", account=True)
         key = (vertex, os.environ.get(name) if name else None,
                *(os.environ.get(n) for n in (
                    "GOOGLE_CLOUD_PROJECT", "GOOGLE_CLOUD_LOCATION",
                    "GOOGLE_APPLICATION_CREDENTIALS", "GOOGLE_GENAI_API_VERSION")))
         if _client is None or key != _client_key:
             if vertex:
-                _client = genai.Client()
+                _client = genai.Client(http_options=types.HttpOptions(timeout=DEFAULT_TIMEOUT_MS))
             else:
                 # Google documents the media resolution of a single image for
                 # v1beta, but the SDK calls v1 unless told otherwise.
@@ -176,7 +192,7 @@ def _get_client():
                 # one saved in the app win.
                 _client = genai.Client(
                     api_key=os.environ[name].strip(),
-                    http_options=types.HttpOptions(api_version=version))
+                    http_options=types.HttpOptions(api_version=version, timeout=DEFAULT_TIMEOUT_MS))
             _client_key = key
         return _client
 
@@ -230,10 +246,6 @@ async def transcribe(*, system_prompt: str, image_jpeg: bytes,
     settings = {**defaults.DEFAULT_SETTINGS, **settings}
     if config.fake_model():
         return await _fake_transcribe(system_prompt, image_jpeg, examples, settings)
-
-    if not credential_status()["configured"]:
-        raise GeminiError("No Gemini API key is configured. Add one on the settings "
-                          "page, or put GEMINI_API_KEY in the .env file.")
 
     timeout_s = float(settings["request_timeout_s"])
     max_retries = int(settings["max_retries"])
@@ -357,17 +369,17 @@ def _explain(exc: Exception, settings: dict, example_count: int, tries: int) -> 
         return exc
     if isinstance(exc, errors.APIError):
         return _explain_api_error(exc, settings, example_count, tried)
-    if isinstance(exc, _TIMEOUT_ERRORS):
+    if isinstance(exc, _TIMEOUT_ERRORS) and not isinstance(exc, _NO_CONNECTION_ERRORS):
         return GeminiError(
             f"Gemini did not answer within {settings['request_timeout_s']} seconds.{tried} "
             f'Try again later, or raise the setting "{_LABELS["request_timeout_s"]}".',
             retryable=True)
-    if isinstance(exc, _CONNECTION_ERRORS) and not isinstance(exc, FileNotFoundError):
-        return GeminiError("Gemini could not be reached. Check the internet connection."
-                           + tried, retryable=True)
+    if isinstance(exc, _CONNECTION_ERRORS):
+        return GeminiError("Gemini could not be reached. Check the internet connection." + tried,
+                           retryable=True, account=isinstance(exc, _NO_CONNECTION_ERRORS))
     if isinstance(exc, auth_exceptions.GoogleAuthError):
         return GeminiError("Signing in to Google Cloud failed. Check the Google Cloud "
-                           f"credentials on this computer. Details: {_redact(str(exc))}")
+                           f"credentials on this computer. Details: {_redact(str(exc))}", account=True)
     return GeminiError("The request to Gemini failed unexpectedly. "
                        f"Details: {type(exc).__name__}: {_redact(str(exc))}")
 
@@ -383,20 +395,20 @@ def _explain_api_error(exc: errors.APIError, settings: dict, example_count: int,
     if code == 429:
         return GeminiError(
             f"The usage limit of your Google account was reached.{tried} Wait a while and try "
-            f'again, or lower the setting "{_LABELS["concurrency"]}".{said}', retryable=True)
+            f'again, or lower the setting "{_LABELS["concurrency"]}".{said}', retryable=True, account=True)
     if code in RETRYABLE_CODES:
         return GeminiError(f"Gemini is overloaded or has a temporary problem (error {code})."
                            f"{tried} Try again later.{said}", retryable=True)
     if code == 401 or "API_KEY_INVALID" in reasons or "api key not valid" in low \
             or "api key expired" in low:
         return GeminiError("Google did not accept the API key. Check the key on the "
-                           f"settings page.{said}")
+                           f"settings page.{said}", account=True)
     if code == 402:
         return GeminiError("The prepaid credit of your Google account is used up. Add credit "
-                           f"in Google AI Studio.{said}")
+                           f"in Google AI Studio.{said}", account=True)
     if code == 403:
         return GeminiError("Google refused access. The API key may be blocked, or your Google "
-                           f"project may need attention in Google AI Studio.{said}")
+                           f"project may need attention in Google AI Studio.{said}", account=True)
     if code == 404:
         return GeminiError(
             f'Google does not offer the model "{settings["model"]}" to you. It may be misspelled '
