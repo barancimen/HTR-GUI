@@ -64,10 +64,11 @@ export async function mount(container) {
   const tableBody = h('tbody');
   const emptyMessage = h('p', { class: 'empty', hidden: true },
     'There are no documents yet. Put your scans into the folder above and scan it, or upload them here.');
+  const column = (label) => h('th', { scope: 'col' }, label);
+  const queueColumn = column('Queue'); // only shown while pages wait
   const table = h('table', { class: 'documents-table', hidden: true },
     h('thead', null, h('tr', null,
-      ['Document', 'Progress', 'Pages', 'New', 'Transcribed', 'Corrected', 'Actions']
-        .map((label) => h('th', { scope: 'col' }, label)))),
+      ['Document', 'Progress', 'Pages', 'New', 'Transcribed', 'Corrected'].map(column), queueColumn, column('Actions'))),
     tableBody);
 
   container.append(h('div', { class: 'library-view' },
@@ -108,12 +109,12 @@ export async function mount(container) {
   function updateButtons() {
     const pages = sum((doc) => doc.page_count);
     const disable = (node, condition) => { node.disabled = busy.has(node) || condition; };
-    disable(transcribeAllButton, sum((doc) => doc.counts.new) === 0);
+    disable(transcribeAllButton, sum((doc) => doc.sendable_count) === 0);
     disable(nextReviewButton, pages === 0);
     disable(nextUncertainButton, pages === 0);
     disable(exportButton, pages === 0);
     for (const row of rows.values()) {
-      disable(row.transcribe, row.doc.counts.new === 0 || row.doc.missing);
+      disable(row.transcribe, row.doc.sendable_count === 0);
     }
   }
 
@@ -163,6 +164,7 @@ export async function mount(container) {
       resumeLink.href = continueAddress(last);
       resumeLink.textContent = `Continue with ${documentLabel(last)} at page ${placeIn(last.id)}`;
     }
+    queueColumn.hidden = !documents.some((doc) => doc.queue_count || doc.batch_count);
     const ids = new Set(documents.map((doc) => doc.id));
     for (const [id, row] of rows) {
       if (!ids.has(id)) { row.node.remove(); rows.delete(id); }
@@ -192,15 +194,17 @@ export async function mount(container) {
     const cells = {
       pages: cell('pages'), new: cell('new'), transcribed: cell('transcribed'), corrected: cell('corrected'),
     };
+    const queue = cell('queue');
     const go = h('a', { class: 'continue-link' });
     const transcribe = button('Transcribe new pages', 'transcribe-document-button', async () => {
+      if (!batchChoice.confirm(row.doc.sendable_count, { noun: 'new page' })) return;
       reportQueued(await post('/transcribe', { document_id: doc.id, only_new: true, batch: batchChoice.chosen() }));
       await refresh();
     });
     const node = h('tr', { class: 'document-row', dataset: { documentId: doc.id } },
       h('th', { scope: 'row', class: 'document-name' }, link, ' ', missing),
       h('td', { class: 'document-progress' }, progress),
-      Object.values(cells),
+      Object.values(cells), queue,
       h('td', { class: 'document-actions' }, go, ' ', transcribe, ' ',
         h('a', { class: 'download-link', href: `/api/documents/${doc.id}/export.md` }, 'Download as Markdown')));
     const row = {
@@ -222,6 +226,15 @@ export async function mount(container) {
         progress.setAttribute('aria-label', done);
         cells.pages.textContent = next.page_count;
         for (const status of ['new', 'transcribed', 'corrected']) cells[status].textContent = counts[status];
+        queue.hidden = queueColumn.hidden;
+        queue.textContent = [
+          next.queue_count && `${next.queue_count} waiting`,
+          next.batch_count && `${next.batch_count} in a batch`,
+        ].filter(Boolean).join(', ');
+        queue.title = [
+          next.queue_count && `${count(next.queue_count, 'page is', 'pages are')} being transcribed or waiting for it.`,
+          next.batch_count && `${count(next.batch_count, 'page is', 'pages are')} waiting for a batch or in one.`,
+        ].filter(Boolean).join(' ');
         go.href = continueAddress(next);
         go.textContent = continueText(next);
       },
@@ -266,8 +279,7 @@ export async function mount(container) {
   }
 
   async function transcribeAll() {
-    const pages = sum((doc) => doc.counts.new);
-    if (!window.confirm(`This sends ${count(pages, 'new page')} to the model. Do you want to start?`)) return;
+    if (!batchChoice.confirm(sum((doc) => doc.sendable_count), { noun: 'new page', always: true })) return;
     reportQueued(await post('/transcribe', { all_new: true, batch: batchChoice.chosen() }));
     await refresh();
   }
