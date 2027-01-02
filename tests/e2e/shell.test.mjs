@@ -57,3 +57,25 @@ test('coming back to a page during a slow save shows the saved text', async () =
   await page.unroute('**/api/versions/*');
   assert.deepEqual(page.problems, []);
 });
+
+test('a view that could not be loaded can be tried again', async () => {
+  const again = page.getByRole('button', { name: 'Try again', exact: true });
+  // The view itself, a module that it needs, and its data.
+  for (const [view, blocked] of [
+    ['examples', '**/views/examples.js'],
+    ['settings', '**/views/fields.js'],
+    ['prompt', '**/api/prompt'],
+  ]) {
+    await page.route(blocked, (route) => route.abort());
+    await page.click(`#app-nav [data-route=${view}]`);
+    await again.waitFor();
+    assert.equal(await page.textContent('#app-main .error'),
+      'This view could not be shown. The server could not be reached.');
+    await page.unroute(blocked);
+    await again.click();
+    await page.waitForSelector('#app-main h1');
+    assert.equal(await again.count(), 0);
+  }
+  assert.ok(page.problems.length > 0);
+  page.problems.length = 0;
+});

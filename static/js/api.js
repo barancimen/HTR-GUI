@@ -1,5 +1,7 @@
 // Calls to the backend. Every function returns parsed JSON or throws ApiError.
 
+export const UNREACHABLE = 'The server could not be reached.';
+
 export class ApiError extends Error {
   constructor(status, message) {
     super(message);
@@ -19,7 +21,7 @@ export async function api(method, path, body) {
   try {
     response = await fetch('/api' + path, options);
   } catch (error) {
-    throw new ApiError(0, 'The server could not be reached.');
+    throw new ApiError(0, UNREACHABLE);
   }
   if (!response.ok) {
     let message = response.statusText;

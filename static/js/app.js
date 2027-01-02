@@ -10,7 +10,7 @@
 // which is awaited before the next view is shown. Use it to save pending
 // work and stop timers.
 
-import { get } from './api.js';
+import { ApiError, get, UNREACHABLE } from './api.js';
 import { clear, h, toast } from './dom.js';
 import { keepSelectWidths } from './select-width.js';
 import { setUpThemeButton } from './theme.js';
@@ -33,6 +33,17 @@ setUpThemeButton(document.getElementById('theme-button'));
 let unmount = null;
 let leaving = Promise.resolve(); // settles when every view that was left has saved its work
 let navigation = 0;
+
+// A module that cannot be fetched gives a TypeError with a technical text.
+async function load(path) {
+  try {
+    return await import(path);
+  } catch (error) {
+    if (!(error instanceof TypeError)) throw error;
+    console.error(error);
+    throw new ApiError(0, UNREACHABLE);
+  }
+}
 
 function leave(view) {
   leaving = leaving.then(view).catch((error) => toast(error.message, 'error'));
@@ -71,13 +82,15 @@ async function navigate() {
   if (id !== undefined) params.id = Number(id);
   if (number !== undefined) params.number = Number(number);
   try {
-    const view = await import(route.module);
+    const view = await load(route.module);
     const result = await view.mount(container, { params, query: new URLSearchParams(search) });
     if (current === navigation) unmount = typeof result === 'function' ? result : null;
     else if (typeof result === 'function') await leave(result);
   } catch (error) {
     console.error(error);
-    container.appendChild(h('p', { class: 'error' }, 'This view could not be shown: ' + error.message));
+    clear(container).append(
+      h('p', { class: 'error' }, 'This view could not be shown. ' + error.message),
+      h('p', { class: 'actions' }, h('button', { type: 'button', onclick: navigate }, 'Try again')));
   }
 }
 
