@@ -113,6 +113,9 @@ test('pages in the queue and in batches are shown, and only pages that can be se
   await page.reload();
   const pdf = page.locator('.document-row', { hasText: 'notebook-2019.pdf' }).last();
   assert.equal(await pdf.locator('.document-queue').innerText(), '2 waiting, 300 in a batch');
+  assert.ok((await pdf.boundingBox()).height < 40, 'a document takes one line');
+  assert.equal(await pdf.locator('.transcribe-document-button').getAttribute('aria-label'),
+    'Transcribe the new pages of notebook-2019.pdf');
   assert.ok(await row('loose-pages').locator('.transcribe-document-button').isDisabled());
   const sendable = (await page.evaluate(async () => (await fetch('/api/documents')).json()))
     .reduce((sum, doc) => sum + doc.sendable_count, 0);
@@ -180,6 +183,7 @@ test('the result of a scan is shown as a message on another page, and on the Doc
     await route.fulfill({ json: result });
   });
   const startScan = async () => {
+    await page.locator('.document-row').first().waitFor();
     const asked = page.waitForRequest('**/api/library/scan');
     await page.evaluate(() => { document.querySelector('.library-folder').open = true; });
     await page.locator('.scan-button').click();

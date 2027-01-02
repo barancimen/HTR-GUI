@@ -252,7 +252,10 @@ export async function mount(container) {
     };
     const queue = cell('queue');
     const go = h('a', { class: 'continue-link' });
-    const transcribe = button('Transcribe new pages', 'transcribe-document-button', async () => {
+    const download = h('a', {
+      class: 'download-link', href: `/api/documents/${doc.id}/export.md`, title: 'Download the text as a Markdown file',
+    }, 'Download');
+    const transcribe = button('Transcribe', 'transcribe-document-button', async () => {
       if (!batchChoice.confirm(row.doc.sendable_count, { noun: 'new page' })) return;
       reportQueued(await post('/transcribe', { document_id: doc.id, only_new: true, batch: batchChoice.chosen() }));
       await refresh();
@@ -261,8 +264,8 @@ export async function mount(container) {
       h('th', { scope: 'row', class: 'document-name' }, link, ' ', missing),
       h('td', { class: 'document-progress' }, progress),
       Object.values(cells), queue,
-      h('td', { class: 'document-actions' }, go, ' ', transcribe, ' ',
-        h('a', { class: 'download-link', href: `/api/documents/${doc.id}/export.md` }, 'Download as Markdown')));
+      h('td', { class: 'document-actions' }, go, ' ', transcribe, ' ', download));
+    transcribe.title = 'Transcribe the new pages of this document';
     const row = {
       node, transcribe, doc,
       update(next) {
@@ -270,6 +273,8 @@ export async function mount(container) {
         const { counts } = next;
         link.textContent = next.name;
         link.title = next.path;
+        transcribe.setAttribute('aria-label', `Transcribe the new pages of ${next.name}`);
+        download.setAttribute('aria-label', `Download ${next.name} as Markdown`);
         missing.hidden = !next.missing;
         node.classList.toggle('missing', next.missing);
         for (const [status, bar] of Object.entries(bars)) {
