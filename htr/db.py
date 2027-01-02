@@ -39,6 +39,9 @@ CREATE TABLE IF NOT EXISTS pages (
   is_example INTEGER NOT NULL DEFAULT 0,
   preprocess TEXT,
   missing INTEGER NOT NULL DEFAULT 0,
+  fingerprint TEXT,  -- of the scan, see imaging.fingerprints
+  file_size INTEGER,  -- of source_file when it was last read
+  file_mtime INTEGER,
   UNIQUE (document_id, page_number)
 );
 CREATE INDEX IF NOT EXISTS pages_document_status ON pages(document_id, status);
@@ -103,7 +106,10 @@ CREATE INDEX IF NOT EXISTS jobs_status ON jobs(status, priority DESC, id);
 """
 
 # Columns that were added after the first release, for databases made before.
-_ADDED_COLUMNS = {"jobs": {"batch": "INTEGER NOT NULL DEFAULT 0", "batch_id": "INTEGER", "facts": "TEXT"}}
+_ADDED_COLUMNS = {
+    "jobs": {"batch": "INTEGER NOT NULL DEFAULT 0", "batch_id": "INTEGER", "facts": "TEXT"},
+    "pages": {"fingerprint": "TEXT", "file_size": "INTEGER", "file_mtime": "INTEGER"},
+}
 
 _local = threading.local()
 

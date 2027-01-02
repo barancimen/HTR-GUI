@@ -51,7 +51,7 @@ def test_load_rgb_gives_bgr(tmp_path):
     assert page.shape == (20, 40, 3) and page.dtype == np.uint8
     assert page[5, 5].tolist() == [0, 0, 255]
     assert page[5, 35].tolist() == [255, 0, 0]
-    assert imaging.count_pages(tmp_path / "a.png") == 1
+    assert len(imaging.fingerprints(tmp_path / "a.png")) == 1
 
 
 @pytest.mark.parametrize("suffix", [".png", ".tif"])
@@ -113,7 +113,7 @@ def test_multi_frame_tiff(tmp_path):
     path = tmp_path / "a.tiff"
     frames = [Image.new("RGB", (30 + i, 20), (i * 100, 0, 0)) for i in range(3)]
     frames[0].save(path, save_all=True, append_images=frames[1:])
-    assert imaging.count_pages(path) == 3
+    assert len(set(imaging.fingerprints(path))) == 3
     for i in range(3):
         page = imaging.load_page(path, i)
         assert page.shape == (20, 30 + i, 3) and page[0, 0].tolist() == [0, 0, i * 100]
@@ -127,7 +127,7 @@ def test_pdf(tmp_path):
         document.new_page(width=144, height=288)
         document.new_page(width=288, height=144).draw_rect((0, 0, 144, 144), fill=(1, 0, 0), color=None)
         document.save(path)
-    assert imaging.count_pages(path) == 2
+    assert len(set(imaging.fingerprints(path))) == 2
     assert imaging.load_page(path).shape == (800, 400, 3)
     page = imaging.load_page(path, 1, pdf_dpi=72)
     assert page.shape == (144, 288, 3)
@@ -142,7 +142,7 @@ def test_pdf_with_password(tmp_path):
         document.new_page()
         document.save(tmp_path / "a.pdf", encryption=pymupdf.PDF_ENCRYPT_AES_256, user_pw="x")
     with pytest.raises(ValueError, match="password"):
-        imaging.count_pages(tmp_path / "a.pdf")
+        imaging.fingerprints(tmp_path / "a.pdf")
 
 
 @pytest.mark.parametrize("suffix", [".jpg", ".png", ".tif"])
@@ -494,6 +494,69 @@ def test_repaired_pdf_is_shown(tmp_path):
     path.write_bytes(data[:data.rindex(b"xref")])
     assert imaging.load_page(path, 0).std() > 10
     assert imaging.load_page(path, 1).min() == 255  # an empty page is not damaged
+
+
+# --- Fingerprints -----------------------------------------------------------
+
+def add_scan(document, seed, rotation=0):
+    image = np.random.default_rng(seed).integers(100, 250, (80, 60), np.uint8)
+    page = document.new_page(width=60, height=80)
+    page.insert_image(page.rect, stream=imaging.encode_jpeg(image))
+    page.set_rotation(rotation)
+
+
+def test_pdf_fingerprints_survive_other_programs(tmp_path):
+    path = tmp_path / "a.pdf"
+    with pymupdf.open() as document:
+        for seed in range(4):
+            add_scan(document, seed)
+        document.new_page(width=60, height=80)
+        document.new_page(width=60, height=80)
+        document.new_page(width=70, height=80)
+        document.save(path)
+    prints = imaging.fingerprints(path)
+    assert len(set(prints)) == 6 and prints[4] == prints[5]
+
+    with pymupdf.open(path) as document:
+        document.delete_page(0)
+        document[1].set_rotation(90)
+        document.save(tmp_path / "shorter.pdf", garbage=4, deflate=True)
+        with pymupdf.open() as copy:
+            copy.insert_pdf(document)
+            copy.save(tmp_path / "copy.pdf")
+    assert imaging.fingerprints(tmp_path / "shorter.pdf") == prints[1:]
+    assert imaging.fingerprints(tmp_path / "copy.pdf") == prints[1:]
+
+
+def test_fingerprint_of_scans_inside_forms(tmp_path):
+    with pymupdf.open() as inner, pymupdf.open() as document:
+        for seed in range(2):
+            add_scan(inner, seed)
+        for seed in range(2):
+            page = document.new_page(width=60, height=80)
+            page.show_pdf_page(page.rect, inner, seed)
+        document.save(tmp_path / "a.pdf")
+    assert len(set(imaging.fingerprints(tmp_path / "a.pdf"))) == 2
+
+
+def test_fingerprint_of_a_mask(tmp_path):
+    with pymupdf.open() as document:
+        for step in (2, 4):
+            mask = np.zeros((80, 60), np.uint8)
+            mask[::step] = 255
+            page = document.new_page(width=60, height=80)
+            page.insert_image(page.rect, stream=jpeg(60, 80), mask=cv2.imencode(".png", mask)[1].tobytes())
+        document.save(tmp_path / "a.pdf")
+    assert len(set(imaging.fingerprints(tmp_path / "a.pdf"))) == 2
+
+
+def test_tiff_fingerprints_follow_the_frames(tmp_path):
+    frames = [Image.fromarray(np.random.default_rng(i).integers(0, 250, (40, 30), np.uint8)) for i in range(4)]
+    for name, chosen in (("a.tif", frames), ("b.tif", frames[:0:-1])):
+        chosen[0].save(tmp_path / name, save_all=True, append_images=chosen[1:], compression="tiff_lzw")
+    prints = imaging.fingerprints(tmp_path / "a.tif")
+    assert len(set(prints)) == 4
+    assert imaging.fingerprints(tmp_path / "b.tif") == prints[:0:-1]
 
 
 # --- Parameters -------------------------------------------------------------

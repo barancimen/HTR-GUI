@@ -11,6 +11,7 @@ import threading
 import time
 from collections import OrderedDict
 from contextlib import suppress
+from functools import partial
 from pathlib import Path
 
 import cv2
@@ -93,17 +94,98 @@ def _open_pdf(path: Path) -> pymupdf.Document:
     return document
 
 
-def count_pages(path: Path) -> int:
-    """Pages of a PDF, frames of a TIFF, 1 for any other image."""
+# --- Fingerprints -----------------------------------------------------------
+
+# The quickest one. It only has to tell scans apart, not to resist an attack.
+_digest = partial(hashlib.sha1, usedforsecurity=False)
+
+_DRAWN = re.compile(rb"/([^\s/\[\]()<>{}%]+)\s+Do\b")
+_NAME_ESCAPE = re.compile(rb"#([0-9a-fA-F]{2})")
+
+
+def fingerprints(path: Path) -> list[str | None]:
+    """One for every page of the file. Two pages have the same fingerprint when
+    they hold the same scan, also in different files of the same type. None
+    stands for a page that cannot be read."""
     path = Path(path)
     if _is_pdf(path):
-        with _pdf_lock, _open_pdf(path) as document:
-            return document.page_count
-    with Image.open(path) as image:
-        if path.suffix.lower() in TIFF_EXTS:
-            return getattr(image, "n_frames", 1)
-        return 1
+        return _pdf_fingerprints(path)
+    with Image.open(path) as image:  # reads only the header
+        frames = getattr(image, "n_frames", 1) if path.suffix.lower() in TIFF_EXTS else 1
+        if frames > 1:
+            return [_frame_fingerprint(path, image, i) for i in range(frames)]
+    with open(path, "rb") as file:
+        return [hashlib.file_digest(file, _digest).hexdigest()]
 
+
+def _frame_fingerprint(path: Path, image: Image.Image, index: int) -> str | None:
+    try:
+        image.seek(index)
+        tags = image.tag_v2
+        digest = _digest(repr((image.size, image.mode, tags.get(259))).encode())
+        # Where the strips or tiles of the frame are, and how long.
+        offsets, sizes = (tags.get(273), tags.get(279)) if 273 in tags else (tags[324], tags[325])
+        with open(path, "rb") as file:
+            for offset, size in zip(offsets, sizes, strict=True):
+                file.seek(offset)
+                digest.update(file.read(size))
+        return digest.hexdigest()
+    except Exception as error:
+        log.warning("Frame %s of %s could not be read: %s", index + 1, path.name, error)
+        return None
+
+
+def _pdf_fingerprints(path: Path) -> list[str | None]:
+    # The lock is free between two pages, so that other pages can be shown
+    # while a large file is read.
+    with _pdf_lock:
+        document = _open_pdf(path)
+        count = document.page_count
+    result, known = [], {}
+    try:
+        for index in range(count):
+            with _pdf_lock:
+                try:
+                    result.append(_pdf_fingerprint(document, index, known))
+                except Exception as error:
+                    log.warning("Page %s of %s could not be read: %s", index + 1, path.name, error)
+                    result.append(None)
+    finally:
+        with _pdf_lock:
+            document.close()
+    return result
+
+
+def _pdf_fingerprint(document: pymupdf.Document, index: int, known: dict[int, bytes]) -> str:
+    """From the content, the images it draws and the size of the page, without
+    decoding an image. Names and numbers inside the file do not count, because
+    programs change them when they save it. `known` keeps what an object gave."""
+    # The key is the form that draws the object, 0 for the page, and its name.
+    images = {(item[9], item[7].encode()): item for item in document.get_page_images(index, full=True)}
+    forms = {(item[2], item[1].encode()): item[0] for item in document.get_page_xobjects(index)}
+
+    def image(xref: int) -> bytes:
+        if xref not in known:
+            known[xref] = _digest(document.xref_stream_raw(xref)).digest()
+        return known[xref]
+
+    def content(owner: int, data: bytes, above: tuple[int, ...]) -> bytes:
+        def drawn(match: re.Match) -> bytes:
+            name = _NAME_ESCAPE.sub(lambda code: bytes([int(code[1], 16)]), match[1])
+            if item := images.get((owner, name)):
+                return image(item[0]) + (image(item[1]) if item[1] else b"")
+            form = forms.get((owner, name))
+            if form and form not in above:
+                return content(form, document.xref_stream(form) or b"", (*above, form))
+            return match[0]
+        return _digest(_DRAWN.sub(drawn, data)).digest()
+
+    page = document[index]
+    box = [round(value, 1) for value in (*page.mediabox, *page.cropbox)]
+    return _digest(content(0, page.read_contents(), ()) + repr(box).encode()).hexdigest()
+
+
+# --- PDF pages --------------------------------------------------------------
 
 def _get_pdf_page(path: Path, page_index: int) -> pymupdf.Page:
     """A page of a document that stays open. The caller holds _pdf_lock."""
