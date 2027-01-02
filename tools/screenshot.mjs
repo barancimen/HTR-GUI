@@ -17,19 +17,24 @@ const WINDOW = { width: 1280, height: 800 };
 const DATE = '2026-11-20T09:30:00.000Z'; // every date in the picture
 
 // What the first page of notebook-2019.pdf says: the Hexenküche sketch
-// in make_samples.py, with an English transcription of it.
+// in make_samples.py, in its own German and with its own spelling. The marks
+// are at the places that are hard to read in the scan.
 const TEXT = `# Hexenküche 1971
 
-- Riemann-Roch theorem: the diagram is commutative!
-    - Two hours of patience for one sense
-    - Black on white: about 400, 500 pages
-- A thirst for knowledge in a logical {?delirium?}
-    - while life goes to Hell in a thousand ways
-- High time to change our {?course?}!
+~~{??} von {?Ringe?}~~
 
-[Illustration: witches' kitchen with two devils]
+Riemann-Roch'scher Satz: der letzte Schrei: das Diagramm
 
-6.12.1971, Alexander Grothendieck
+K·(X) —f!→ K·(Y)
+↓ T(f) ch_X, ↓ ch_Y
+Gr K·(X) ⊗_Z Q —f*→ Gr K·(Y) ⊗_Z Q
+
+[Illustration: zwei Teufel mit Gabeln an einem Feuer]
+
+ist kommutatif! Um dieser Aussage über f: X → Y einen approximativen Sinn zu geben, musste ich nahezu zwei Stunden lang die Geduld der Zuhörer missbrauchen. Schwartz auf weiss (in Springer's Lecture Notes) nimmt's wohl an die 400, 500 Seiten. Ein packendes Beispiel dafür, wie unser Wissens- und Entdeckungsdrang sich immer mehr in einem lebensentrückten {?logischen?} Delirium auslebt, während das Leben selbst auf tausendfache Art zum Teufel geht - und mit endgültiger Vernichtung bedroht ist. Höchste Zeit, unsern Kurs zu ändern!
+
+(6.12.1971)
+Alexander Grothendieck
 `;
 
 // Fills the library and returns the id of the page to show.
