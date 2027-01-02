@@ -84,3 +84,40 @@ test('pages can be sent as a batch', async () => {
   assert.ok(await page.getByLabel('As a batch, at half price').isChecked());
   assert.deepEqual(page.problems, []);
 });
+
+test('pages in batches are counted on their own', async () => {
+  const jobs = await app.api('GET', '/jobs');
+  const batch = (id, status) => ({
+    id, status, error: null, created_at: '2026-11-20T09:30:00+00:00', sent_at: '2026-11-20T09:30:00+00:00', pages: 200,
+  });
+  let answer = {
+    ...jobs,
+    counts: { ...jobs.counts, running: 0, queued: 12, batch: 400, error: 2 },
+    running: [],
+    batches: [batch(1, 'waiting'), batch(2, 'sending')],
+    pause_note: 'The queue is paused for a minute.',
+  };
+  await page.route('**/api/jobs', (route) => route.fulfill({ json: answer }));
+  await page.goto(app.baseUrl + '/#/jobs');
+  await waitForCount('batch', 400);
+  await waitForCount('running', 0);
+  assert.equal(await page.textContent('.pause-note'), 'The queue is paused for a minute.');
+  assert.equal(await page.textContent('.no-running'),
+    '400 pages are in batches. No other page is being transcribed right now.');
+  const menu = (text) => page.waitForFunction((wanted) =>
+    document.getElementById('nav-jobs').textContent === wanted, text);
+  await menu('Queue (12 waiting, 400 in batches, 2 failed)');
+
+  // The server cannot cancel a batch while it is being sent.
+  const rows = page.locator('.jobs-batches tbody tr');
+  assert.equal(await rows.nth(0).getByRole('button').count(), 1);
+  assert.equal(await rows.nth(1).getByRole('button').count(), 0);
+
+  answer = { ...jobs, counts: { ...jobs.counts, batch: undefined }, pause_note: undefined };
+  await menu('Queue');
+  await waitForCount('batch', 0);
+  assert.ok(await page.locator('.pause-note').isHidden());
+  assert.equal(await page.textContent('.no-running'), 'No page is being transcribed right now.');
+  await page.unroute('**/api/jobs');
+  assert.deepEqual(page.problems, []);
+});

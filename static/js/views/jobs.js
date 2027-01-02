@@ -8,6 +8,7 @@ const REFRESH_MS = 2000;
 const COUNTS = [
   ['queued', 'Waiting'],
   ['running', 'Running'],
+  ['batch', 'In batches'],
   ['done', 'Finished'],
   ['error', 'Failed'],
   ['cancelled', 'Cancelled'],
@@ -27,8 +28,9 @@ export async function mount(container) {
 
   const cells = Object.fromEntries(COUNTS.map(([key]) => [key, h('td', { dataset: { count: key } })]));
   const connection = h('p', { class: 'error message-error', role: 'status', hidden: true });
+  const pauseNote = h('p', { class: 'pause-note', role: 'status', hidden: true });
   const runningList = h('ul', { class: 'jobs-running' });
-  const noRunning = h('p', null, 'No page is being transcribed right now.');
+  const noRunning = h('p', { class: 'no-running' });
   const batchBody = h('tbody');
   const batchNote = h('p', { class: 'batch-note', role: 'status' });
   const batchTable = h('table', { class: 'jobs-batches' },
@@ -48,10 +50,15 @@ export async function mount(container) {
   const moreErrors = h('p', { class: 'jobs-more-errors' });
 
   function show(jobs) {
-    for (const [key] of COUNTS) setText(cells[key], String(jobs.counts[key]));
+    for (const [key] of COUNTS) setText(cells[key], String(jobs.counts[key] ?? 0));
     syncRows(runningList, jobs.running, (job) => h('li', null,
       h('a', { href: '#/page/' + job.page_id }, `${job.document_name}, page ${job.page_number}`),
       job.started_at ? `, started ${shortDate(job.started_at)}` : ''));
+    setText(pauseNote, jobs.pause_note || '');
+    pauseNote.hidden = !jobs.pause_note;
+    setText(noRunning, sentence(jobs.counts.batch ?? 0, 'No page is being transcribed right now.',
+      '1 page is in a batch. No other page is being transcribed right now.',
+      `${jobs.counts.batch} pages are in batches. No other page is being transcribed right now.`));
     noRunning.hidden = jobs.running.length > 0;
     syncRows(errorBody, jobs.errors, (job) => h('tr', null,
       h('td', null, h('a', { href: '#/page/' + job.page_id }, job.document_name)),
@@ -63,7 +70,7 @@ export async function mount(container) {
       h('td', null, batch.pages),
       h('td', null, BATCH_STATES[batch.status],
         batch.error && h('p', { class: 'job-error' }, `The last check failed and is repeated. ${batch.error}`)),
-      h('td', null, batch.status === 'cancelling' ? null
+      h('td', null, ['sending', 'cancelling'].includes(batch.status) ? null
         : actionButton('Cancel this batch', `/batches/${batch.id}/cancel`, () => 'The batch is being cancelled.'))));
     batchTable.hidden = jobs.batches.length === 0;
     setText(batchNote, jobs.batch_note || '');
@@ -110,6 +117,7 @@ export async function mount(container) {
   container.append(
     h('h1', null, 'Queue'),
     connection,
+    pauseNote,
     h('table', { class: 'jobs-counts' },
       h('thead', null, h('tr', null, COUNTS.map(([, label]) => h('th', { scope: 'col' }, label)))),
       h('tbody', null, h('tr', null, COUNTS.map(([key]) => cells[key])))),

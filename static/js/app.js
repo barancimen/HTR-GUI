@@ -104,7 +104,7 @@ async function navigate() {
   }
 }
 
-// Shows how many pages are waiting, running or failed next to "Queue".
+// Shows how many pages are running, waiting, in batches or failed next to "Queue".
 async function refreshQueue() {
   const link = document.getElementById('nav-jobs');
   try {
@@ -112,6 +112,7 @@ async function refreshQueue() {
     const parts = [];
     if (counts.running) parts.push(counts.running + ' running');
     if (counts.queued) parts.push(counts.queued + ' waiting');
+    if (counts.batch) parts.push(counts.batch + ' in batches');
     if (counts.error) parts.push(counts.error + ' failed');
     link.textContent = parts.length ? `Queue (${parts.join(', ')})` : 'Queue';
     link.classList.toggle('has-errors', counts.error > 0);
