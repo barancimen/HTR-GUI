@@ -38,13 +38,18 @@ POLL_SECONDS = 60
 HOLD_SECONDS = 600         # before trying again after Google's limit was reached
 LOOKUP_SECONDS = 600       # a batch not listed at Google after this was never started
 GIVE_UP_HOURS = 72         # Google drops a batch after 48 hours
-REQUEST_TIMEOUT_MS = 600_000
+CALL_TIMEOUT_MS = 60_000    # for short requests
+CREATE_TIMEOUT_MS = 120_000
+FILE_TIMEOUT_MS = 300_000   # for each part of an upload or a download
+STOP_SECONDS = 3            # to wait for a request that is under way when the app stops
 
 OPEN = ("preparing", "sending", "waiting", "cancelling")
 _UNCLEAR_CODES = {408, 500, 502, 503, 504}
 
 _hold = {"until": 0.0, "note": None}
 _stopping = threading.Event()
+_wake = threading.Event()
+_thread: threading.Thread | None = None
 
 
 # --- Google -----------------------------------------------------------------
@@ -53,42 +58,47 @@ class Google:
     """The calls that are made to Google. All of them block."""
 
     @staticmethod
-    def _options() -> types.HttpOptions:
-        return types.HttpOptions(timeout=REQUEST_TIMEOUT_MS,
+    def _options(timeout_ms: int = CALL_TIMEOUT_MS) -> types.HttpOptions:
+        return types.HttpOptions(timeout=timeout_ms,
                                  retry_options=types.HttpRetryOptions(attempts=1))
 
     def upload(self, path: Path, mime_type: str) -> tuple[str, str]:
         """Returns the name and the address of the uploaded file."""
         file = gemini._get_client().files.upload(file=str(path), config=types.UploadFileConfig(
-            display_name=path.name, mime_type=mime_type, http_options=self._options()))
+            display_name=path.name, mime_type=mime_type, http_options=self._options(FILE_TIMEOUT_MS)))
         return file.name, file.uri
 
     def create(self, model: str, file_name: str, token: str) -> str:
         return gemini._get_client().batches.create(
             model=model, src=file_name, config=types.CreateBatchJobConfig(
-                display_name=token, http_options=self._options())).name
+                display_name=token, http_options=self._options(CREATE_TIMEOUT_MS))).name
 
     def find(self, token: str) -> str | None:
-        for batch in gemini._get_client().batches.list(config=types.ListBatchJobsConfig(page_size=100)):
+        for batch in gemini._get_client().batches.list(config=types.ListBatchJobsConfig(
+                page_size=100, http_options=self._options())):
             if batch.display_name == token:
                 return batch.name
         return None
 
     def state(self, name: str) -> tuple[str, str | None, str | None]:
         """Returns the state, the name of the file with the answers and the error."""
-        batch = gemini._get_client().batches.get(name=name)
+        batch = gemini._get_client().batches.get(
+            name=name, config=types.GetBatchJobConfig(http_options=self._options()))
         return (gemini._name(batch.state).removeprefix("JOB_STATE_"),
                 batch.dest.file_name if batch.dest else None,
                 batch.error.message if batch.error else None)
 
     def download(self, file_name: str) -> bytes:
-        return gemini._get_client().files.download(file=file_name)
+        return gemini._get_client().files.download(file=file_name, config=types.DownloadFileConfig(
+            http_options=self._options(FILE_TIMEOUT_MS)))
 
     def cancel(self, name: str) -> None:
-        gemini._get_client().batches.cancel(name=name)
+        gemini._get_client().batches.cancel(name=name, config=types.CancelBatchJobConfig(
+            http_options=self._options()))
 
     def delete_file(self, name: str) -> None:
-        gemini._get_client().files.delete(name=name)
+        gemini._get_client().files.delete(name=name, config=types.DeleteFileConfig(
+            http_options=self._options()))
 
 
 class FakeGoogle:
@@ -439,6 +449,8 @@ def _store(batch, content: bytes) -> None:
 
 def _follow() -> None:
     for batch in db.all_rows("SELECT * FROM batches WHERE status IN ('sending', 'waiting', 'cancelling')"):
+        if _stopping.is_set():
+            return
         try:
             (_check if batch["name"] else _look_up)(batch)
         except Exception as exc:
@@ -503,23 +515,35 @@ def _work() -> None:
         pass
 
 
-async def run(event: asyncio.Event) -> None:
-    """Runs for as long as the app. Stops between two pages."""
-    try:
-        while True:
-            event.clear()
-            work = asyncio.create_task(asyncio.to_thread(_work))
-            try:
-                await asyncio.shield(work)
-            except asyncio.CancelledError:
-                _stopping.set()
-                await asyncio.gather(work, return_exceptions=True)
-                raise
-            except Exception:
-                log.exception("The batches could not be handled")
-            try:
-                await asyncio.wait_for(event.wait(), 0.5 if config.fake_model() else POLL_SECONDS)
-            except TimeoutError:
-                pass
-    finally:
-        _stopping.set()
+def _run() -> None:
+    while True:
+        _wake.clear()
+        if _stopping.is_set():
+            return
+        try:
+            _work()
+        except Exception:
+            log.exception("The batches could not be handled")
+        _wake.wait(0.5 if config.fake_model() else POLL_SECONDS)
+
+
+def start() -> None:
+    """Handle the batches in a thread of their own. The end of the app does not
+    wait for it, because a request to Google can take minutes."""
+    global _thread
+    recover()
+    _thread = threading.Thread(target=_run, name="batches", daemon=True)
+    _thread.start()
+
+
+def wake() -> None:
+    _wake.set()
+
+
+def stop() -> None:
+    """Stop between two pages. A request that takes longer is given up: every
+    step can be picked up again at the next start."""
+    _stopping.set()
+    _wake.set()
+    if _thread:
+        _thread.join(STOP_SECONDS)

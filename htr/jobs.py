@@ -228,35 +228,34 @@ class Runner:
     def __init__(self) -> None:
         self._loop: asyncio.AbstractEventLoop | None = None
         self._event: asyncio.Event | None = None
-        self._batch_event: asyncio.Event | None = None
-        self._tasks: list[asyncio.Task] = []
+        self._task: asyncio.Task | None = None
 
     async def start(self) -> None:
         from . import batch  # which needs this module
         lock.take()
         _end_pause()
         await asyncio.to_thread(_recover)
-        await asyncio.to_thread(batch.recover)
+        await asyncio.to_thread(batch.start)
         self._loop, self._event = asyncio.get_running_loop(), asyncio.Event()
-        self._batch_event = asyncio.Event()
-        self._tasks = [asyncio.create_task(self._dispatch(self._event)),
-                       asyncio.create_task(batch.run(self._batch_event))]
+        self._task = asyncio.create_task(self._dispatch(self._event))
 
     async def stop(self) -> None:
         """Stop at once. Unfinished jobs are picked up at the next start."""
-        tasks, self._tasks, self._loop = self._tasks, [], None
-        for task in tasks:
+        from . import batch
+        task, self._task, self._loop = self._task, None, None
+        if task:
             task.cancel()
-        await asyncio.gather(*tasks, return_exceptions=True)
+            await asyncio.gather(task, asyncio.to_thread(batch.stop), return_exceptions=True)
         lock.release()
 
     def wake(self) -> None:
         """Look at the queue now. May be called from any thread."""
+        from . import batch
+        batch.wake()
         loop, event = self._loop, self._event
         if loop and event:
             try:
                 loop.call_soon_threadsafe(event.set)
-                loop.call_soon_threadsafe(self._batch_event.set)
             except RuntimeError:
                 pass  # the loop has just been closed
 

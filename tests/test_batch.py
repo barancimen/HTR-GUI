@@ -3,6 +3,8 @@
 import base64
 import json
 import sqlite3
+import threading
+import time
 
 import pytest
 from google.genai import errors
@@ -231,6 +233,65 @@ def test_failed_check_is_repeated(pages, remote, monkeypatch):
     assert "could not be reached" in batch.summary()["batches"][0]["error"]
     monkeypatch.undo()
     monkeypatch.setenv("HTR_FAKE_MODEL", "1")
+
+
+def test_stopping_does_not_wait_for_google(pages, remote, monkeypatch):
+    monkeypatch.setattr(batch, "STOP_SECONDS", 0.2)
+    jobs.enqueue(pages[:1], batch=True)
+    batch._work()
+    with db.tx() as conn:
+        conn.execute("INSERT INTO batches (token, name, status, model, created_at, sent_at) "
+                     "VALUES ('second', 'batches/2', 'waiting', 'm', ?, ?)", (db.now(), db.now()))
+    asked, release = threading.Event(), threading.Event()
+    states = []
+
+    def state(name):
+        states.append(name)
+        asked.set()
+        release.wait(20)
+        return "RUNNING", None, None
+    monkeypatch.setattr(remote, "state", state)
+    batch.start()
+    try:
+        assert asked.wait(5)
+        began = time.monotonic()
+        batch.stop()
+        assert time.monotonic() - began < 2
+        assert batch._thread.daemon
+    finally:
+        release.set()
+        batch._thread.join(5)
+    assert len(states) == 1  # the second batch is not asked for any more
+
+
+def test_every_call_has_a_time_limit(monkeypatch):
+    calls = {}
+
+    class Recorder:
+        def __init__(self, path=""):
+            self.path = path
+
+        def __getattr__(self, name):
+            return Recorder(f"{self.path}.{name}")
+
+        def __iter__(self):
+            return iter(())
+
+        def __call__(self, **kwargs):
+            calls[self.path] = kwargs["config"].http_options.timeout
+            return self
+    monkeypatch.setattr(gemini, "_get_client", Recorder)
+    google = batch.Google()
+    google.find("token")
+    google.download("files/1")
+    google.cancel("batches/1")
+    google.delete_file("files/1")
+    google.create("model", "files/1", "token")
+    google.upload(config.data_dir() / "x.jpg", "image/jpeg")
+    google.state("batches/1")
+    assert calls == {".batches.list": 60_000, ".batches.get": 60_000, ".batches.cancel": 60_000,
+                     ".files.delete": 60_000, ".batches.create": 120_000, ".files.download": 300_000,
+                     ".files.upload": 300_000}
 
 
 def test_cancelling(pages, remote):
