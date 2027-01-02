@@ -171,3 +171,7 @@ def test_transaction_rolls_back(database):
     assert database.active_prompt() is not None
     database.init()
     assert len(database.all_rows("SELECT * FROM prompts")) == 1
+
+
+def test_commits_are_written_to_disk_at_once(database):
+    assert database.connect().execute("PRAGMA synchronous").fetchone()[0] == 2  # FULL
