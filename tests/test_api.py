@@ -225,6 +225,31 @@ def test_saving_text_completes_labels_and_keeps_the_original(api, ids):
     assert (saved["original_text"], saved["edited"]) == (label, True)
 
 
+def test_a_stale_text_does_not_overwrite_a_newer_one(api, ids, scans):
+    version = add(api, ids[4], "[Illustration: a cat]\none")
+    url = f"/api/versions/{version['id']}"
+
+    def put(text, **base):
+        return api.put(url, json={"text": text, **base})
+
+    # The client may send the label as it was typed or as it came back.
+    first = put("[Illustration: a cat]\ntwo", base=version["text"]).json()["text"]
+    second = put("[Illustration: a cat]\nthree", base="[Illustration: a cat]\r\ntwo").json()["text"]
+    assert "changed somewhere else" in refused(put("stale", base=first), 409)
+    assert api.get(url).json()["text"] == second
+    assert put(second, base=first).status_code == 200  # the same text again does no harm
+
+    (scans / "notes" / "img1.png").unlink()
+    (scans / "notes" / "img3.png").write_bytes((scans / "notes" / "img2.png").read_bytes())
+    (scans / "notes" / "img2.png").unlink()
+    api.post("/api/library/scan")
+    renumbered = api.get(url).json()["text"]
+    assert renumbered != second and "img3.png" in renumbered
+    assert "stale" not in put("four", base=second).json()["text"]
+    assert put("five").json()["text"] == "five"  # without a base nothing is compared
+    refused(put("six", base=None), 422)
+
+
 def test_editing_keeps_a_page_corrected(api, ids):
     version = add(api, ids[0], "a")
     patch(api, ids[0], status="corrected")

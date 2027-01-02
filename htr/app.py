@@ -222,6 +222,7 @@ def list_styles():
 
 class VersionText(Body):
     text: str
+    base: str = None  # the text that the client last received for this version
 
 
 class NewVersion(Body):
@@ -236,7 +237,7 @@ def get_version(version_id: int):
 
 @api.put("/versions/{version_id}")
 def put_version(version_id: int, body: VersionText):
-    services.save_version_text(version_id, body.text)
+    services.save_version_text(version_id, body.text, body.base)
     return queries.version_detail(version_id)
 
 

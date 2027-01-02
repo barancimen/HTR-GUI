@@ -121,12 +121,22 @@ def _newlines(text: str) -> str:
     return text.replace("\r\n", "\n").replace("\r", "\n")
 
 
-def save_version_text(version_id: int, text: str) -> None:
+def save_version_text(version_id: int, text: str, base: str | None = None) -> None:
+    """Store a changed text. `base` is the text that the change was made to.
+    When another text was stored since then, nothing is changed."""
     with db.tx() as conn:
         version = get_version(version_id)
         page = get_page(version["page_id"])
-        text = textops.label_illustrations(_newlines(text), page["source_file"], page["page_number"])
+
+        def labelled(value: str) -> str:
+            return textops.label_illustrations(_newlines(value), page["source_file"], page["page_number"])
+
+        text = labelled(text)
         if text != version["text"]:
+            # A scan may have renumbered the labels since the base was read.
+            if base is not None and labelled(base) != version["text"]:
+                raise UserError("This text was changed somewhere else, for example in another tab, so "
+                                "yours was not saved. Reload the page to see the stored text.", 409)
             conn.execute("UPDATE versions SET text = ?, updated_at = ? WHERE id = ?",
                          (text, db.now(), version_id))
 
