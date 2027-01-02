@@ -1,12 +1,6 @@
-// Words for versions and dates.
+// Words for versions and pages.
 
-export function shortDate(iso) {
-  const date = new Date(iso);
-  if (!iso || Number.isNaN(date.getTime())) return iso || '';
-  const day = date.toLocaleDateString('en-GB', { day: 'numeric', month: 'short', year: 'numeric' });
-  const time = date.toLocaleTimeString('en-GB', { hour: '2-digit', minute: '2-digit' });
-  return `${day} ${time}`;
-}
+import { shortDate } from '../../dom.js';
 
 export function versionLabel(version) {
   const parts = [`Version ${version.number}`, version.source, shortDate(version.created_at)];

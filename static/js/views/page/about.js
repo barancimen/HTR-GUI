@@ -2,8 +2,8 @@
 // which example pages would be sent now.
 
 import { get } from '../../api.js';
-import { attempt, clear, formatPercent, h } from '../../dom.js';
-import { pageLabel, shortDate } from './labels.js';
+import { attempt, clear, formatPercent, h, shortDate } from '../../dom.js';
+import { pageLabel } from './labels.js';
 
 const USAGE = [
   ['prompt_tokens', 'sent'],
@@ -20,25 +20,28 @@ export function createVersionInfo(ctx) {
   const element = h('details', { class: 'version-info', ontoggle: render },
     h('summary', null, 'About this version'), body);
   let version = null;
-  let drawn = '';
+  let drawn = null; // the id of the version whose details are shown
+  const changed = h('span');
+  const errorRate = h('dd');
+  const errorRateName = h('dt', null, 'Error rate against the corrected text');
 
   function render() {
     element.hidden = !version;
     if (!version || !element.open) return;
-    // The text does not appear here, so most saves change nothing.
-    const { text, original_text: original, ...rest } = version;
-    const state = JSON.stringify(rest);
-    if (state === drawn) return;
-    drawn = state;
+    // These change while the user types. The rest stays as it is, so that a
+    // section that was opened stays open.
+    changed.textContent = shortDate(version.updated_at);
+    errorRate.textContent = formatPercent(version.cer);
+    errorRate.hidden = version.cer === null;
+    errorRateName.hidden = errorRate.hidden;
+    if (version.id === drawn) return;
+    drawn = version.id;
 
     const rows = [
       ['Made by', version.source === 'model' ? `the model ${version.model}` : 'hand'],
       ['Created', shortDate(version.created_at)],
-      ['Last changed', shortDate(version.updated_at)],
+      ['Last changed', changed],
     ];
-    if (version.cer !== null) {
-      rows.push(['Error rate against the corrected text', formatPercent(version.cer)]);
-    }
     if (version.usage) {
       rows.push(['Tokens', USAGE.filter(([key]) => version.usage[key] !== undefined)
         .map(([key, words]) => `${version.usage[key].toLocaleString('en-GB')} ${words}`).join(', ')]);
@@ -47,7 +50,8 @@ export function createVersionInfo(ctx) {
 
     const used = version.params?.preprocess;
     clear(body).append(
-      h('dl', null, rows.map(([name, value]) => [h('dt', null, name), h('dd', null, value)])),
+      h('dl', null, rows.map(([name, value]) => [h('dt', null, name), h('dd', null, value)]),
+        errorRateName, errorRate),
       ...(version.prompt_text ? [h('details', { class: 'version-prompt' },
         h('summary', null, 'The prompt that was used'), h('pre', null, version.prompt_text))] : []),
       ...(used ? [h('details', { class: 'version-image-settings' },
