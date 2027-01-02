@@ -32,7 +32,7 @@ def test_transcription_is_stored(library_client, page_ids, wait_for_jobs):
     answer = library_client.post("/api/transcribe", json={"page_ids": page_ids[:1]}).json()
     assert (answer["queued"], answer["skipped"]) == (1, 0)
     summary = wait_for_jobs()
-    assert summary["counts"] == {"queued": 0, "running": 0, "done": 1, "error": 0, "cancelled": 0}
+    assert summary["counts"] == {"queued": 0, "running": 0, "batch": 0, "done": 1, "error": 0, "cancelled": 0}
     job = library_client.get(f"/api/jobs/{answer['job_ids'][0]}").json()
     assert set(job) == {"id", "page_id", "status", "error", "version_id"}
     assert (job["status"], job["page_id"], job["error"]) == ("done", page_ids[0], None)
