@@ -108,3 +108,18 @@ test('coming back during a save shows what was saved', async () => {
   await page.unroute('**/api/settings');
   assert.deepEqual(page.problems, []);
 });
+
+test('a stored key that is not used is announced', async () => {
+  let answer = { configured: true, source: 'environment', used: false };
+  await page.route('**/api/credential', (route) => route.fulfill({ json: answer }));
+  const store = async (expected) => {
+    await page.getByLabel('Gemini API key', { exact: true }).fill('made-up');
+    await page.getByRole('button', { name: 'Store the key' }).click();
+    await page.locator('.settings-credential .form-message', { hasText: expected }).waitFor();
+  };
+  await store(/^The key was stored, but it is not used /);
+  answer = { configured: true, source: 'env_file' };
+  await store(/^The key was stored\.$/);
+  await page.unroute('**/api/credential');
+  assert.deepEqual(page.problems, []);
+});

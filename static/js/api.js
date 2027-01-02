@@ -53,7 +53,7 @@ export function query(params) {
 }
 
 // The address of a page image. variant is "original", "processed" or "thumb".
-// params is an optional object of preprocessing values to preview. cacheKey
+// params is an optional object of image settings to preview. cacheKey
 // is any value that changes when the image should be fetched again.
 export function imageUrl(pageId, variant = 'processed', params = null, cacheKey = '') {
   return `/api/pages/${pageId}/image` + query({

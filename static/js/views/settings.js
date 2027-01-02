@@ -7,8 +7,8 @@ import { recall, remember } from '../storage.js';
 import { createField } from './fields.js';
 
 const CREDENTIAL_TEXT = {
-  environment: 'An API key is set in the environment of the app.',
-  env_file: 'An API key is stored in the .env file.',
+  environment: 'A Gemini API key is set in the environment of the app.',
+  env_file: 'A Gemini API key is stored in the .env file.',
   vertex: 'The app uses Vertex AI with the Google Cloud account that is set in the environment.',
   fake: 'The app runs in test mode. It makes up transcriptions and sends nothing to Google.',
 };
@@ -44,7 +44,7 @@ export async function mount(container) {
   return () => saving;
 }
 
-// --- Google credential ------------------------------------------------------
+// --- Gemini API key ---------------------------------------------------------
 
 function credentialSection(credential) {
   const status = h('p', { class: 'credential-status', role: 'status' });
@@ -54,30 +54,33 @@ function credentialSection(credential) {
 
   function show(current) {
     status.textContent = current.configured
-      ? CREDENTIAL_TEXT[current.source] || 'A credential is configured.'
-      : 'No API key is configured yet, so pages cannot be transcribed.';
+      ? CREDENTIAL_TEXT[current.source] || 'A Gemini API key is set.'
+      : 'No Gemini API key is set yet, so pages cannot be transcribed.';
   }
 
   async function save(event) {
     event.preventDefault();
     const key = input.value.trim();
     if (!key) {
-      message.error('Enter an API key first.');
+      message.error('Enter a Gemini API key first.');
       return;
     }
     await message.run(button, async () => {
-      show(await put('/credential', { api_key: key }));
+      const answer = await put('/credential', { api_key: key });
+      show(answer);
       input.value = '';
-      return 'The key was stored.';
+      return answer.used === false
+        ? 'The key was stored, but it is not used as long as the environment of the app sets another key or Vertex AI.'
+        : 'The key was stored.';
     });
   }
 
   show(credential);
   return h('section', { class: 'settings-credential' },
-    h('h2', null, 'Google credential'),
+    h('h2', null, h('label', { for: 'api-key' }, 'Gemini API key')),
     status,
     h('form', { onsubmit: save },
-      h('p', null, h('label', { for: 'api-key' }, 'Gemini API key'), ' ', input, ' ', button),
+      h('p', null, input, ' ', button),
       message.node),
     h('p', { class: 'help' }, 'The key is kept in a file called ', h('code', null, '.env'),
       ' in the app folder and is never shown here. You can also set ', h('code', null, 'GEMINI_API_KEY'),
@@ -126,7 +129,7 @@ function imageSection(settings) {
   return h('section', { class: 'settings-image' },
     h('h2', null, 'Default image settings'),
     h('p', { class: 'help' }, 'These settings prepare each scan before it is sent. They apply to every page that has no '
-      + 'settings of its own. You can try them out with a live preview on any page.'),
+      + 'image settings of its own. You can try them out with a live preview on any page.'),
     form);
 }
 
