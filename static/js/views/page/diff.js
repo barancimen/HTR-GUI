@@ -57,6 +57,11 @@ export function createDiff(ctx, { flush, onShow, onClose }) {
     const index = versions.findIndex((version) => version.id === shown);
     if (index < 0) return ['', ''];
     const version = versions[index];
+    // On a corrected page, other versions are measured against the corrected one.
+    const current = versions.find((item) => item.is_current);
+    if (ctx.detail.status === 'corrected' && version !== current) {
+      return [String(version.id), String(current.id)];
+    }
     const other = versions[index - 1] ?? versions[index + 1];
     return [version.edited ? `${version.id}:original` : String(other?.id ?? ''), String(version.id)];
   }
