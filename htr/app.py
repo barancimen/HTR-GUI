@@ -18,8 +18,8 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel, ConfigDict
 
-from . import (batch, config, db, defaults, export, gemini, imaging, jobs, library, queries, services,
-               uploads, validation)
+from . import (batch, config, db, defaults, export, gemini, guard, imaging, jobs, library, queries,
+               services, uploads, validation)
 from .errors import UserError, not_found
 
 log = logging.getLogger(__name__)
@@ -454,6 +454,7 @@ async def _lifespan(app: FastAPI):
 
 def create_app() -> FastAPI:
     app = FastAPI(title="HTR-GUI", lifespan=_lifespan)
+    app.add_middleware(guard.Guard)
 
     @app.exception_handler(UserError)
     def user_error(request: Request, error: UserError):
