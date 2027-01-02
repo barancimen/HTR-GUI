@@ -97,6 +97,7 @@ fieldset { margin: 1rem 0; min-width: 0; border: 1px solid var(--line); }
 legend, .field label, form > p > label:first-child { font-weight: bold; }
 .field { padding-block: .8rem; border-bottom: 1px solid var(--line); }
 .field input:not([type=checkbox]), .field select { display: block; margin-block: .4rem; }
+.field select { display: flex; }
 .field input[type=text] { width: min(100%, 42rem); }
 .search-form > p:first-child, .settings-credential form > p:first-child {
   display: grid; gap: 8px; grid-template-columns: minmax(0,1fr) auto;
