@@ -46,3 +46,41 @@ test('all uncertain marks are found and marked', async () => {
   assert.equal(await page.locator('.search-document').count(), new Set(matches.map((m) => m.document_id)).size);
   assert.deepEqual(page.problems, []);
 });
+
+test('one document can be searched, and the rest of many matches can be shown', async () => {
+  const [first] = pages;
+  const other = pages.find((entry) => entry.document_id !== first.document_id);
+  const lines = (word, count) => Array.from({ length: count }, (_, index) => `${word} ${index + 1}`).join('\n');
+  await app.api('PUT', '/versions/' + first.current_version_id, { text: lines('walrus', 1203) });
+  await app.api('PUT', '/versions/' + other.current_version_id, { text: lines('walrus', 2) });
+
+  await page.fill('#search-pattern', 'walrus');
+  await page.selectOption('#search-document', String(other.document_id));
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  await summary('^2 lines match\\.$');
+  assert.ok(await page.locator('.search-more').isHidden());
+  assert.equal(await page.inputValue('#search-document'), String(other.document_id));
+
+  await page.selectOption('#search-document', '');
+  await page.getByRole('button', { name: 'Search', exact: true }).click();
+  await summary('^1205 lines match\\. The first 500 are shown\\.$');
+  await page.getByRole('button', { name: 'Show 500 more' }).click();
+  await summary('The first 1000 are shown');
+  const links = page.locator('a.search-match');
+  assert.equal(await links.count(), 1000);
+  assert.ok(await links.nth(500).evaluate((node) => node === document.activeElement));
+  assert.ok(await page.locator('.show-more').isHidden(), 'fewer than 500 are left');
+
+  // The way back from a page leads to the same place in the longer list.
+  await links.nth(900).click();
+  await page.locator('.page-view').waitFor();
+  await page.goBack();
+  await summary('The first 1000 are shown');
+  await page.waitForFunction(() => [...document.querySelectorAll('a.search-match')].indexOf(document.activeElement) === 900);
+
+  await page.getByRole('button', { name: 'Show all 1205' }).click();
+  await summary('^1205 lines match\\.$');
+  assert.equal(await links.count(), 1205);
+  assert.ok(await page.locator('.search-more').isHidden());
+  assert.deepEqual(page.problems, []);
+});
