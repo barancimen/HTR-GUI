@@ -124,3 +124,45 @@ test('the button in the corner switches between light and dark, and the choice i
   assert.equal(await paper(), light);
   assert.deepEqual(page.problems, []);
 });
+
+// Shows the view what the server would say about a document with many pages.
+const MANY = 30;
+function manyPages(change = () => ({})) {
+  return page.route(`**/api/documents/${doc.id}`, async (route) => {
+    const answer = await (await route.fetch()).json();
+    const pages = Array.from({ length: MANY }, (_, index) => ({
+      ...answer.pages[0], id: 9000 + index, page_number: index + 1, style: '', job_status: null, job_batch: false, ...change(index),
+    }));
+    await route.fulfill({ json: { ...answer, page_count: MANY, sendable_count: MANY - 1, pages } });
+  });
+}
+const openDocument = async () => {
+  await page.goto('about:blank');
+  await page.goto(`${app.baseUrl}/#/doc/${doc.id}`);
+  await page.locator('.page-grid .page-cell').first().waitFor();
+};
+
+test('many pages are only sent after a question that says how many and at which price', async () => {
+  await page.evaluate(() => localStorage.removeItem('htr.pages'));
+  await manyPages((index) => (index === 0 ? { job_status: 'running', job_batch: true }
+    : index === 1 ? { job_status: 'queued', job_batch: true } : {}));
+  await openDocument();
+  const cells = page.locator('.page-grid .page-cell');
+  assert.equal(await cells.nth(0).getAttribute('title'), 'Page 1: new, in a batch');
+  assert.equal(await cells.nth(1).getAttribute('title'), 'Page 2: new, waiting for a batch');
+  const asked = [];
+  const answer = (dialog) => { asked.push(dialog.message()); dialog.dismiss(); };
+  page.on('dialog', answer);
+  await page.locator('.transcribe-new-button').click();
+  await page.locator('.select-all-button').click();
+  await page.locator('.batch-choice input').check();
+  await page.locator('.transcribe-selected-button').click();
+  await page.locator('.batch-choice input').uncheck();
+  page.off('dialog', answer);
+  assert.deepEqual(asked, [
+    'This sends 29 new pages to the model, now and at the normal price. Do you want to start?',
+    'This sends 28 pages to the model, as a batch at half price. Do you want to start?',
+  ]);
+  await page.unroute(`**/api/documents/${doc.id}`);
+  assert.deepEqual(page.problems, []);
+});

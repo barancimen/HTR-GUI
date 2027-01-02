@@ -12,9 +12,11 @@ const STATUSES = { new: 'New', transcribed: 'Transcribed', corrected: 'Corrected
 const JOBS = {
   queued: 'waiting in the queue', running: 'being transcribed', error: 'the last transcription failed',
 };
+const BATCH_JOBS = { queued: 'waiting for a batch', running: 'in a batch' };
 
 const count = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
 const pagesWere = (n) => count(n, 'page was', 'pages were');
+const isWaiting = (page) => page.job_status === 'queued' || page.job_status === 'running';
 
 export async function mount(container, { params }) {
   const url = '/documents/' + params.id;
@@ -41,7 +43,7 @@ export async function mount(container, { params }) {
   const continueLink = h('a', { class: 'continue-link' });
   const batchChoice = createBatchChoice(nameTranscribeButton);
   const transcribeNewButton = button('Transcribe new pages', 'transcribe-new-button', () => transcribe(
-    { document_id: params.id, only_new: true }));
+    { document_id: params.id, only_new: true }, doc.sendable_count, 'new page'));
   const resetImageButton = button('Remove these image settings', 'reset-image-settings-button', resetImageSettings);
   const imageNotice = h('p', { class: 'image-settings-notice', hidden: true },
     'This document has its own image settings, which are used instead of the general ones. ', resetImageButton);
@@ -70,7 +72,8 @@ export async function mount(container, { params }) {
   const styleList = h('datalist', { id: 'style-names' });
   const setStyleButton = button('Set the style', 'set-style-button', setStyle);
   const selectionButtons = [
-    button('Transcribe', 'transcribe-selected-button', () => transcribe({ page_ids: [...selected] })),
+    button('Transcribe', 'transcribe-selected-button', () => transcribe({ page_ids: [...selected] },
+      doc.pages.filter((page) => selected.has(page.id) && !page.missing && !isWaiting(page)).length, 'page')),
     button('Mark as corrected', 'mark-corrected-button',
       () => change({ status: 'corrected' }, 'marked as corrected')),
     button('Mark as not corrected', 'mark-not-corrected-button',
@@ -156,7 +159,7 @@ export async function mount(container, { params }) {
 
   function updateButtons() {
     const disable = (node, condition) => { node.disabled = busy.has(node) || condition; };
-    disable(transcribeNewButton, doc.counts.new === 0 || doc.missing);
+    disable(transcribeNewButton, doc.sendable_count === 0);
     for (const node of selectionButtons) disable(node, selected.size === 0);
   }
 
@@ -169,7 +172,7 @@ export async function mount(container, { params }) {
     if (closed || mine !== request) return;
     doc = loaded;
     show();
-    if (doc.pages.some((page) => page.job_status === 'queued' || page.job_status === 'running')) schedule();
+    if (doc.pages.some(isWaiting)) schedule();
   }
 
   function schedule() {
@@ -250,7 +253,7 @@ export async function mount(container, { params }) {
             next.style && `style ${next.style}`,
             marks && count(marks, 'uncertain mark'),
             next.is_example && 'used as an example',
-            JOBS[next.job_status],
+            (next.job_batch ? BATCH_JOBS : JOBS)[next.job_status],
             next.missing && 'the scan is missing',
           ].filter(Boolean);
           node.dataset.status = next.status;
@@ -379,7 +382,9 @@ export async function mount(container, { params }) {
 
   // --- Actions ---
 
-  async function transcribe(body) {
+  // pages is the number that will really be sent.
+  async function transcribe(body, pages, noun) {
+    if (!batchChoice.confirm(pages, { noun })) return;
     const { queued, skipped } = await post('/transcribe', { ...body, batch: batchChoice.chosen() });
     toast(`${pagesWere(queued)} added to the queue.`
       + (skipped ? ` ${pagesWere(skipped)} skipped because the scan is missing or the page is already in the queue.` : ''));
