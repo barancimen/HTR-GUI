@@ -157,8 +157,8 @@ def patch_page(page_id: int, body: PagePatch):
 
 
 @api.get("/pages/{page_id}/image")
-def page_image(page_id: int, variant: Literal["processed", "original", "thumb"] = "processed",
-               params: str = ""):
+def page_image(request: Request, page_id: int,
+               variant: Literal["processed", "original", "thumb"] = "processed", params: str = ""):
     page = services.get_page(page_id)
     settings = db.get_settings()
     path = services.scan_path(page, settings)
@@ -176,9 +176,16 @@ def page_image(page_id: int, variant: Literal["processed", "original", "thumb"] 
         values = imaging.normalize_params({**values, **preview})
         if variant != "thumb":
             cache_dir = None
-    source = {"path": path, "page_index": page["source_index"], "pdf_dpi": settings["pdf_dpi"],
-              "cache_dir": cache_dir}
+    source = {"path": path, "page_index": page["source_index"], "pdf_dpi": settings["pdf_dpi"]}
     try:
+        # The browser asks every time and gets a short answer while nothing has
+        # changed, so a new scan or another rotation shows at once.
+        used = values if variant == "processed" else values["rotate"]
+        tag = f'"{imaging.image_tag(**source, variant=variant, params=used)}"'
+        headers = {"Cache-Control": "private, no-cache", "ETag": tag}
+        if tag in request.headers.get("if-none-match", ""):
+            return Response(status_code=304, headers=headers)
+        source["cache_dir"] = cache_dir
         if variant == "processed":
             data = imaging.render_processed(params=values, **source)
         else:
@@ -187,8 +194,7 @@ def page_image(page_id: int, variant: Literal["processed", "original", "thumb"] 
     except Exception as error:
         log.warning("Page %s could not be shown: %s", page_id, error)
         raise UserError(f"The image in {page['source_file']} could not be read: {error}", 422) from error
-    return Response(data, media_type="image/jpeg",
-                    headers={"Cache-Control": "private, max-age=3600"})
+    return Response(data, media_type="image/jpeg", headers=headers)
 
 
 @api.get("/pages/{page_id}/examples")

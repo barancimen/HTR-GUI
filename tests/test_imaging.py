@@ -676,3 +676,38 @@ def test_render_original(scan, tmp_path):
 def test_missing_file(tmp_path):
     with pytest.raises(FileNotFoundError):
         imaging.render_original(tmp_path / "no.png", 0, cache_dir=tmp_path)
+
+
+# --- The image in the browser -----------------------------------------------
+
+def test_browser_gets_a_short_answer_until_the_image_changes(library_client, scans, monkeypatch):
+    page_id = library_client.get("/api/pages").json()["pages"][0]["id"]
+
+    def ask(variant, tag=""):
+        return library_client.get(f"/api/pages/{page_id}/image", params={"variant": variant},
+                                  headers={"If-None-Match": tag})
+
+    tags = {}
+    for variant in ("processed", "original", "thumb"):
+        answer = ask(variant)
+        assert answer.status_code == 200
+        assert answer.headers["cache-control"] == "private, no-cache"
+        tags[variant] = answer.headers["etag"]
+    assert len(set(tags.values())) == 3
+    with monkeypatch.context() as patch:
+        for name in ("render_processed", "render_original", "_read_layout"):
+            patch.setattr(imaging, name, lambda *a, **k: pytest.fail("rendered again"))
+        for variant, tag in tags.items():
+            answer = ask(variant, f'"other", W/{tag}')
+            assert (answer.status_code, answer.content) == (304, b"")
+            assert answer.headers["etag"] == tag
+
+    library_client.patch(f"/api/pages/{page_id}", json={"preprocess": {"gamma": 2}})
+    assert ask("processed", tags["processed"]).status_code == 200
+    assert ask("thumb", tags["thumb"]).status_code == 304
+    library_client.patch(f"/api/pages/{page_id}", json={"preprocess": {"rotate": 90}})
+    assert ask("thumb", tags["thumb"]).status_code == 200
+    library_client.patch(f"/api/pages/{page_id}", json={"preprocess": None})
+    assert ask("thumb", tags["thumb"]).status_code == 304
+    os.utime(scans / "book.pdf", (1, 1))
+    assert ask("thumb", tags["thumb"]).status_code == 200

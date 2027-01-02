@@ -501,6 +501,13 @@ def encode_jpeg(img: np.ndarray, quality: int = 90) -> bytes:
     return data.tobytes()
 
 
+def image_tag(path: Path, page_index: int, **options) -> str:
+    """Changes whenever the file or the options do. Reads nothing but the
+    file's size and time, so it never waits for a page that is being rendered."""
+    key = [CACHE_VERSION, *_file_key(Path(path)), page_index, options]
+    return hashlib.sha256(json.dumps(key, sort_keys=True).encode()).hexdigest()[:32]
+
+
 def _cached(cache_dir: Path | None, path: Path, key: dict, render) -> bytes:
     """Return the cached bytes for `key`, or call `render` and store them."""
     if cache_dir is None:
