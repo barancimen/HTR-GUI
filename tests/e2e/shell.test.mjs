@@ -92,3 +92,14 @@ test('the menu and the title say which view is open', async () => {
       .evaluateAll((links) => links.map((link) => link.dataset.route)), entry ? [entry] : []);
   }
 });
+
+test('the wheel scrolls and leaves a focused number alone', async () => {
+  await go('#/settings');
+  const field = page.locator('#setting-max_retries');
+  await field.focus();
+  await field.hover();
+  const before = await field.inputValue();
+  await page.mouse.wheel(0, 200);
+  await page.waitForFunction(() => window.scrollY > 0);
+  assert.equal(await field.inputValue(), before);
+});

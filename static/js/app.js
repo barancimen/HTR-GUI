@@ -120,6 +120,11 @@ async function refreshQueue() {
   }
 }
 
+// The wheel would change the number in a focused field instead of scrolling.
+document.addEventListener('wheel', ({ target }) => {
+  if (target === document.activeElement && target.type === 'number') target.blur();
+}, { passive: true });
+
 window.addEventListener('hashchange', navigate);
 navigate();
 refreshQueue();
