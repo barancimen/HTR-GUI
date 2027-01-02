@@ -1,6 +1,13 @@
 """Writing transcriptions as Markdown."""
 
+import os
+import threading
+from pathlib import Path
+
 from . import config, db, library, queries, services
+
+# Two exports at once would write the same temporary files.
+_lock = threading.Lock()
 
 
 def markdown(document_id: int) -> str:
@@ -32,6 +39,17 @@ def file_names() -> dict[int, str]:
     return names
 
 
+def _write(path: Path, text: str) -> None:
+    """Replace the file in one step, so that it is never half written."""
+    temporary = path.with_name(f".{path.name}.tmp")
+    try:
+        temporary.write_text(text, encoding="utf-8")
+        os.replace(temporary, path)
+    except OSError:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 def export(document_id: int | None) -> dict:
     """Write one file per document that has any text."""
     if document_id is not None:
@@ -42,9 +60,10 @@ def export(document_id: int | None) -> dict:
     folder = config.export_dir()
     folder.mkdir(parents=True, exist_ok=True)
     names, written = file_names(), []
-    for id_ in ids:
-        text = markdown(id_)
-        if text:
-            (folder / names[id_]).write_text(text, encoding="utf-8")
-            written.append(names[id_])
+    with _lock:
+        for id_ in ids:
+            text = markdown(id_)
+            if text:
+                _write(folder / names[id_], text)
+                written.append(names[id_])
     return {"dir": str(folder), "written": written}
