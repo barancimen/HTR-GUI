@@ -123,6 +123,54 @@ def test_errors_are_readable(api, ids):
     refused(api.put("/api/prompt", content="{"), 422)
 
 
+@pytest.mark.parametrize("number", [2 ** 63, 10 ** 30, -2 ** 63 - 1])
+def test_numbers_that_the_database_cannot_hold(api, ids, number):
+    for path in ("documents/{}", "documents/{}/pages/1", "documents/{}/export.md", "pages/{}", "pages/{}/image",
+                 "pages/{}/examples", "versions/{}", "jobs/{}", "prompts/{}", "pages?document_id={}",
+                 "pages/next?after={}"):
+        answer = api.get("/api/" + path.format(number))
+        assert 400 <= answer.status_code < 500, path
+        refused(answer, answer.status_code)
+    refused(patch(api, ids[0], current_version_id=number))
+    refused(api.delete(f"/api/versions/{number}"))
+    refused(api.post(f"/api/batches/{number}/cancel"))
+    refused(api.post(f"/api/pages/{ids[0]}/versions", json={"copy_of": number}))
+    refused(api.post("/api/transcribe", json={"document_id": number}))
+    refused(api.post("/api/transcribe", json={"page_ids": [number]}), 404)
+    refused(api.post("/api/export", json={"document_id": number}), 400)
+    assert api.get(f"/api/pages?offset={number}").status_code in (200, 422)
+
+
+def test_half_characters_are_refused(api, ids):
+    """Such as the first half of an emoji, which JSON can name on its own."""
+    version = add(api, ids[0], "text")
+    before = page(api, ids[0])
+
+    def send(method, path, body):
+        return refused(api.request(method, "/api/" + path, content=body,
+                                   headers={"Content-Type": "application/json"}), 400)
+
+    for method, path, body in (
+            ("PUT", f"versions/{version['id']}", r'{"text": "a\ud800"}'),
+            ("PUT", f"versions/{version['id']}", b'{"text": "a\xed\xa0\x80"}'),
+            ("POST", f"pages/{ids[0]}/versions", r'{"text": "\udc80"}'),
+            ("PATCH", f"pages/{ids[0]}", r'{"style": "\ud800"}'),
+            ("POST", "pages/bulk", r'{"page_ids": [%d], "style": "\ud800"}' % ids[0]),
+            ("PUT", "prompt", r'{"text": "\ud800"}'),
+            ("PUT", "settings", r'{"model": "\ud800"}'),
+            ("PUT", "settings", r'{"library_dir": "\udc80"}'),
+            ("PUT", "settings", r'{"uncertain_regex": "\ud800"}')):
+        assert "cannot be stored" in send(method, path, body) or "library_dir" in body, body
+    send("PUT", "settings", r'{"\ud800": 1}')  # an answer that repeats the name
+    refused(api.patch(f"/api/pages/{ids[0]}", content=r'{"\ud800": 1}',
+                      headers={"Content-Type": "application/json"}), 422)
+    assert page(api, ids[0]) == before
+    # A whole emoji is fine, also as two halves.
+    answer = api.put(f"/api/versions/{version['id']}", content=r'{"text": "\ud83d\ude00"}',
+                     headers={"Content-Type": "application/json"})
+    assert answer.json()["text"] == "\U0001F600"
+
+
 def test_index_and_static_files(api):
     assert "<html" in api.get("/").text
     response = api.get("/static/js/app.js")

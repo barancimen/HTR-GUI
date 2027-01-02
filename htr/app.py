@@ -442,6 +442,11 @@ def _cache_limit() -> int:
         return DEFAULT_CACHE_GB * 10 ** 9
 
 
+def _refuse(message: str, status: int = 400) -> JSONResponse:
+    # The message may repeat what was sent, even what cannot be written as UTF-8.
+    return JSONResponse({"detail": message.encode("utf-8", "replace").decode()}, status)
+
+
 @asynccontextmanager
 async def _lifespan(app: FastAPI):
     db.init()
@@ -458,16 +463,26 @@ def create_app() -> FastAPI:
 
     @app.exception_handler(UserError)
     def user_error(request: Request, error: UserError):
-        return JSONResponse({"detail": error.message}, error.status)
+        return _refuse(error.message, error.status)
 
     @app.exception_handler(RequestValidationError)
     def invalid_request(request: Request, error: RequestValidationError):
-        return JSONResponse({"detail": _validation_message(error)}, 422)
+        return _refuse(_validation_message(error), 422)
+
+    # SQLite refuses these two when a route hands it such a value.
+    @app.exception_handler(OverflowError)
+    def too_large(request: Request, error: OverflowError):
+        if "SQLite" not in str(error):
+            raise error
+        return _refuse("The request contains a number that is too large.")
+
+    @app.exception_handler(UnicodeEncodeError)
+    def half_character(request: Request, error: UnicodeEncodeError):
+        return _refuse("The text contains a broken character that cannot be stored. Remove it and try again.")
 
     @app.exception_handler(Exception)
     def unexpected_error(request: Request, error: Exception):
-        return JSONResponse({"detail": "Something went wrong in the app. The terminal it runs in "
-                                       "shows the details."}, 500)
+        return _refuse("Something went wrong in the app. The terminal it runs in shows the details.", 500)
 
     @app.get("/", include_in_schema=False)
     def index():
