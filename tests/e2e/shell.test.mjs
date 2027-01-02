@@ -132,3 +132,19 @@ test('the look follows the system until another one is chosen, in every tab', as
   await page.emulateMedia({ colorScheme: null });
   await other.close();
 });
+
+test('an error is shown once and can be closed with the keyboard', async () => {
+  await page.evaluate(async () => {
+    const { toast } = await import('/static/js/dom.js');
+    toast('It failed.', 'error');
+    toast('Something else failed.', 'error');
+    toast('It failed.', 'error');
+  });
+  const errors = page.locator('.message-error .message-text');
+  assert.deepEqual(await errors.allTextContents(), ['Something else failed.', 'It failed.']);
+  await page.getByRole('button', { name: 'Close this message' }).first().focus();
+  await page.keyboard.press('Enter');
+  assert.deepEqual(await errors.allTextContents(), ['It failed.']);
+  await page.getByRole('button', { name: 'Close this message' }).click();
+  assert.equal(await errors.count(), 0);
+});

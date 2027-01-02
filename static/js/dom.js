@@ -34,14 +34,23 @@ export function clear(node) {
   return node;
 }
 
-// Shows a short message in the header. kind is "info" or "error". Errors
-// stay until they are clicked, other messages disappear after a few seconds.
+// Shows a short message in the corner. kind is "info" or "error". Errors
+// stay until they are closed, other messages disappear after a few seconds.
+// A message that is already there is replaced, so it is never shown twice.
 export function toast(message, kind = 'info') {
   const area = document.getElementById('app-messages');
-  const item = h('div', { class: 'message message-' + kind }, message);
-  item.addEventListener('click', () => item.remove());
+  const isError = kind === 'error';
+  const item = h('div', { class: 'message message-' + kind },
+    h('span', { class: 'message-text' }, message),
+    isError && h('button', {
+      type: 'button', class: 'message-close', title: 'Close', 'aria-label': 'Close this message',
+      onclick: () => item.remove(),
+    }, '\u00d7'));
+  for (const shown of [...area.children]) {
+    if (shown.className === item.className && shown.textContent === item.textContent) shown.remove();
+  }
   area.appendChild(item);
-  if (kind !== 'error') setTimeout(() => item.remove(), 4000);
+  if (!isError) setTimeout(() => item.remove(), 4000);
 }
 
 // Runs an async action and reports a failure as an error message.
