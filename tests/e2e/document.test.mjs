@@ -74,3 +74,20 @@ test('the document and its pages are shown', async () => {
   await page.waitForFunction((hash) => location.hash === hash, '#/page/' + pages[3].id);
   assert.deepEqual(page.problems, []);
 });
+
+test('an open list is as wide as its box, which keeps its width', async () => {
+  await page.goto(`${app.baseUrl}/#/doc/${doc.id}`);
+  const filter = page.locator('#filter-status');
+  await filter.waitFor();
+  const width = () => filter.evaluate((node) => node.getBoundingClientRect().width);
+  const before = await width();
+  await filter.click();
+  const list = await filter.evaluate((node) => parseFloat(getComputedStyle(node, '::picker(select)').width));
+  assert.ok(Math.abs(list - before) < 0.5, `the list is ${list} wide and the box ${before}`);
+  assert.ok(await filter.evaluate((node) => [...node.options].every((option) => option.scrollWidth <= option.clientWidth)));
+  await filter.locator('option', { hasText: 'Transcribed' }).click();
+  assert.equal(await filter.inputValue(), 'transcribed');
+  assert.equal(await width(), before);
+  await filter.selectOption('');
+  assert.deepEqual(page.problems, []);
+});
