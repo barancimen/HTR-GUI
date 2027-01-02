@@ -342,6 +342,92 @@ def test_open_documents(tmp_path, monkeypatch):
     assert len(imaging._documents) == imaging._DOCUMENT_ITEMS
 
 
+# --- Layered PDF pages ------------------------------------------------------
+
+def jpeg(width, height, value=230):
+    return imaging.encode_jpeg(np.full((height, width), value, np.uint8))
+
+
+def png(width, height):
+    array = np.zeros((height, width), np.uint8)
+    array[::4] = 255
+    return cv2.imencode(".png", array)[1].tobytes()
+
+
+def layered(path, draw, rotation=0):
+    """A page of 4 by 6 inches. Returns (resolution, has lines or text)."""
+    with pymupdf.open() as document:
+        page = document.new_page(width=288, height=432)
+        draw(page)
+        page.set_rotation(rotation)
+        document.save(path)
+    return imaging._read_layout(path, 0)[2:]
+
+
+@pytest.mark.parametrize("rotation", [0, 90])
+def test_sharp_mask_over_coarse_layers(tmp_path, rotation):
+    def draw(page):
+        page.insert_image(page.rect, stream=jpeg(400, 600))
+        page.insert_image(page.rect, stream=jpeg(200, 300, 30), mask=png(1200, 1800))
+    path = tmp_path / "a.pdf"
+    dpi, ink = layered(path, draw, rotation)
+    assert dpi == pytest.approx((300, 300)) and not ink
+    page = imaging.load_page(path)
+    assert sorted(page.shape[:2]) == [1200, 1800]
+    # The fine lines of the mask are still there.
+    assert np.ptp(page[600, 600:616].astype(int), axis=0).max() > 150 or \
+        np.ptp(page[600:616, 600].astype(int), axis=0).max() > 150
+
+
+def test_sharp_part_of_a_page(tmp_path):
+    def draw(part):
+        def add(page):
+            page.insert_image(page.rect, stream=jpeg(400, 600))
+            page.insert_image(part, stream=jpeg(round(part.width * 5), round(part.height * 5), 30))
+        return add
+    large, logo = pymupdf.Rect(40, 40, 240, 240), pymupdf.Rect(10, 10, 60, 50)
+    assert layered(tmp_path / "a.pdf", draw(large))[0] == pytest.approx((360, 360))
+    assert layered(tmp_path / "b.pdf", draw(logo))[0] == pytest.approx((100, 100))
+
+
+def test_scan_in_strips(tmp_path):
+    def draw(page):
+        for top in range(0, 432, 36):
+            page.insert_image(pymupdf.Rect(0, top, 288, top + 36), stream=jpeg(1200, 150),
+                              keep_proportion=False)
+    assert layered(tmp_path / "a.pdf", draw)[0] == pytest.approx((300, 300))
+
+
+@pytest.mark.parametrize("add", [
+    lambda page: page.draw_line((50, 100), (200, 100)),
+    lambda page: page.insert_text((50, 100), "Seen")])
+def test_scan_with_lines_or_text_uses_pdf_dpi(tmp_path, add):
+    def draw(page):
+        page.insert_image(page.rect, stream=jpeg(400, 600))
+        add(page)
+    path = tmp_path / "a.pdf"
+    assert layered(path, draw) == (pytest.approx((100, 100)), True)
+    assert imaging.load_page(path, pdf_dpi=200).shape == (1200, 800, 3)
+    assert imaging.load_page(path, pdf_dpi=72).shape == (600, 400, 3)
+
+
+def test_unseen_text_does_not_count(tmp_path):
+    def draw(page):
+        page.insert_text((50, 100), "Below the scan")
+        page.insert_image(page.rect, stream=jpeg(400, 600))
+        page.insert_text((50, 100), "Found by OCR", render_mode=3)
+    path = tmp_path / "a.pdf"
+    assert layered(path, draw) == (pytest.approx((100, 100)), False)
+    assert imaging.load_page(path, pdf_dpi=200).shape == (600, 400, 3)
+
+
+def test_text_below_a_see_through_image_counts(tmp_path):
+    def draw(page):
+        page.insert_text((50, 100), "Seen")
+        page.insert_image(page.rect, stream=jpeg(200, 300), mask=png(200, 300))
+    assert layered(tmp_path / "a.pdf", draw)[1]
+
+
 # --- Parameters -------------------------------------------------------------
 
 @pytest.mark.parametrize("params", [None, {}, [], "text", 5])

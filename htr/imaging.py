@@ -26,15 +26,19 @@ TIFF_EXTS = {".tif", ".tiff"}
 Image.MAX_IMAGE_PIXELS = 500_000_000
 
 # Part of the disk cache key. Raise it when the processing changes.
-CACHE_VERSION = 1
+CACHE_VERSION = 2
 
 ORIGINAL_JPEG_QUALITY = 88
 
 # No PDF page is rendered with a longer side than this.
 MAX_PDF_SIDE = 5000
 
-# A PDF page is a scan when one image covers at least this share of it.
+# A PDF page is a scan when images cover at least this share of it.
 SCAN_COVERAGE = 0.8
+
+# A scan is rendered as sharply as the sharpest images that cover this share of
+# the page together. A small logo does not count.
+SHARP_COVERAGE = 0.1
 
 # The background estimate never goes below this, so that black scanner borders
 # are not amplified into noise.
@@ -60,9 +64,13 @@ _pdf_lock = threading.Lock()
 _DOCUMENT_ITEMS = 4
 _documents: OrderedDict[tuple, pymupdf.Document] = OrderedDict()
 
+# Width and height of a PDF page in inches, the resolution if it is a scan, and
+# whether lines or text can be seen on it.
+Layout = tuple[float, float, tuple[float, float] | None, bool]
+
 # The result of _read_layout for each page that was used.
 _LAYOUT_ITEMS = 20_000
-_layouts: OrderedDict[tuple, tuple[float, float, tuple[float, float] | None]] = OrderedDict()
+_layouts: OrderedDict[tuple, Layout] = OrderedDict()
 
 
 def _is_pdf(path: Path) -> bool:
@@ -111,52 +119,100 @@ def _get_pdf_page(path: Path, page_index: int) -> pymupdf.Page:
     return document[page_index]
 
 
-def _scan_dpi(page: pymupdf.Page) -> tuple[float, float] | None:
-    """The horizontal and vertical resolution of a scanned page, None for other pages."""
-    best = None
+def _mask_sizes(page: pymupdf.Page) -> dict[tuple[int, int], tuple[int, int]]:
+    """{size of an image: size of its mask} for the images on a page."""
+    sizes = {}
+    for _, mask, width, height, *_ in page.get_images(full=True):
+        if mask:
+            found = [page.parent.xref_get_key(mask, key) for key in ("Width", "Height")]
+            if all(kind == "int" for kind, _ in found):
+                size = tuple(int(value) for _, value in found)
+                sizes[width, height] = max(size, sizes.get((width, height), size))
+    return sizes
+
+
+def _image_dpi(size: tuple[int, int], matrix: pymupdf.Matrix) -> tuple[float, float]:
+    """The horizontal and vertical resolution of an image on the page."""
+    # The first two and the next two numbers are the image's width and
+    # height as they lie on the page, also when the image is turned.
+    a, b, c, d = tuple(matrix)[:4]
+    across = size[0] * 72 / math.hypot(a, b)
+    down = size[1] * 72 / math.hypot(c, d)
+    dpi = (down, across) if abs(b) > abs(a) else (across, down)
+    # Fax scans have fewer lines than columns. They keep their proportions.
+    return (max(dpi), max(dpi)) if max(dpi) > 1.01 * min(dpi) else dpi
+
+
+def _scan_dpi(page: pymupdf.Page) -> tuple[tuple[float, float] | None, bool]:
+    """The resolution of a scanned page, None for other pages, and whether
+    lines or text can be seen on the page."""
     # MuPDF gives the positions of images before the page's own rotation.
     turn = page.rotation_matrix
-    for info in page.get_image_info():
+    infos = page.get_image_info()
+    masks = _mask_sizes(page) if any(info["has-mask"] for info in infos) else {}
+    shares, images = [], []
+    for info in infos:
         covered = pymupdf.Rect(info["bbox"]) * turn & page.rect
-        if covered.is_empty or covered.get_area() < SCAN_COVERAGE * page.rect.get_area():
-            continue
-        # The first two and the next two numbers are the image's width and
-        # height as they lie on the page, also when the image is turned.
-        a, b, c, d = tuple(pymupdf.Matrix(info["transform"]) * turn)[:4]
-        across = info["width"] * 72 / math.hypot(a, b)
-        down = info["height"] * 72 / math.hypot(c, d)
-        dpi = (down, across) if abs(b) > abs(a) else (across, down)
-        # Fax scans have fewer lines than columns. They keep their proportions.
-        if max(dpi) > 1.01 * min(dpi):
-            dpi = (max(dpi), max(dpi))
-        # Some scanners store the ink and the paper as separate images.
-        if best is None or max(dpi) > max(best):
-            best = dpi
-    return best
+        share = 0 if covered.is_empty else covered.get_area() / page.rect.get_area()
+        shares.append(share)
+        if share:
+            size = (info["width"], info["height"])
+            matrix = pymupdf.Matrix(info["transform"]) * turn
+            dpi = _image_dpi(size, matrix)
+            # Some scanners store the ink as a sharp mask over a coarse colour.
+            if info["has-mask"] and size in masks:
+                dpi = max(dpi, _image_dpi(masks[size], matrix), key=max)
+            images.append((dpi, share))
+
+    ink, position = False, 0
+    for kind, box in page.get_bboxlog():
+        if kind in ("fill-image", "fill-imgmask"):
+            # Text below the scan itself cannot be seen.
+            if (position < len(infos) and shares[position] >= SCAN_COVERAGE
+                    and kind == "fill-image" and not infos[position]["has-mask"]):
+                ink = False
+            position += 1
+        elif kind in ("fill-path", "stroke-path", "fill-text", "stroke-text", "fill-shade"):
+            # A straight line has no area, so it gets a margin.
+            ink = ink or ((pymupdf.Rect(box) + (-1, -1, 1, 1)) * turn).intersects(page.rect)
+
+    if sum(shares) < SCAN_COVERAGE:
+        return None, ink
+    covered = 0
+    for dpi, share in sorted(images, key=lambda image: max(image[0]), reverse=True):
+        covered += share
+        if covered >= SHARP_COVERAGE:
+            break
+    return dpi, ink
 
 
-def _read_layout(path: Path, page_index: int) -> tuple[float, float, tuple[float, float] | None]:
-    """Width and height of a PDF page in inches, and the resolution if it is a scan."""
+def _read_layout(path: Path, page_index: int) -> Layout:
     key = (*_file_key(path), page_index)
-    with _pdf_lock:
-        if key not in _layouts:
+    # Without the lock, so that an image in the cache does not wait for a page
+    # that is being rendered.
+    layout = _layouts.get(key)
+    if layout is None:
+        with _pdf_lock:
             page = _get_pdf_page(path, page_index)
-            _layouts[key] = (page.rect.width / 72, page.rect.height / 72, _scan_dpi(page))
+            layout = (page.rect.width / 72, page.rect.height / 72, *_scan_dpi(page))
+            _layouts[key] = layout
             while len(_layouts) > _LAYOUT_ITEMS:
                 _layouts.popitem(last=False)
-        _layouts.move_to_end(key)
-        return _layouts[key]
+    return layout
 
 
 def _render_size(path: Path, page_index: int, pdf_dpi: int, max_side: int) -> tuple[int, int] | None:
     """Width and height in pixels at which to render a PDF page, None for image files.
 
-    Scans are never enlarged, and other pages never go above pdf_dpi.
+    Scans are never enlarged, and other pages never go above pdf_dpi. A scan
+    that also has lines or text is rendered in pdf_dpi at least.
     """
     if not _is_pdf(path):
         return None
-    width, height, scan_dpi = _read_layout(path, page_index)
+    width, height, scan_dpi, ink = _read_layout(path, page_index)
     dpi_x, dpi_y = scan_dpi or (pdf_dpi, pdf_dpi)
+    if ink and max(dpi_x, dpi_y) < pdf_dpi:
+        dpi_x = dpi_y = pdf_dpi
     width, height = width * dpi_x, height * dpi_y
     limit = min(max_side, MAX_PDF_SIDE) if max_side > 0 else MAX_PDF_SIDE
     scale = min(1, limit / max(width, height))
