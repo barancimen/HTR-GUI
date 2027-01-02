@@ -67,7 +67,7 @@ def patch_document(document_id: int, body: DocumentPatch):
     services.get_document(document_id)
     with db.tx() as conn:
         conn.execute("UPDATE documents SET preprocess = ? WHERE id = ?",
-                     (db.dumps(services.clean_overrides(body.preprocess)), document_id))
+                     (db.dumps(services.check_overrides(body.preprocess)), document_id))
     return queries.document(document_id)
 
 

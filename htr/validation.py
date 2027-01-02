@@ -3,10 +3,11 @@
 import math
 from pathlib import Path
 
-from . import config, db, defaults, patterns
+from . import config, db, defaults, imaging, patterns
 from .errors import UserError
 
 _SPEC = {entry["key"]: entry for entry in defaults.SETTINGS_SPEC}
+_IMAGE_SPEC = {entry["key"]: entry for entry in defaults.PREPROCESS_SPEC}
 
 
 def check_settings(changes: dict, current: dict) -> dict:
@@ -17,7 +18,7 @@ def check_settings(changes: dict, current: dict) -> dict:
         if key == "preprocess":
             if not isinstance(value, dict):
                 raise UserError('The setting "preprocess" must be a set of image processing values.')
-            checked[key] = value
+            checked[key] = check_image_settings(value)
         elif key in _SPEC:
             checked[key] = _check(_SPEC[key], value)
             if key == "uncertain_regex" and value not in (current[key], defaults.UNCERTAIN_REGEX):
@@ -25,6 +26,17 @@ def check_settings(changes: dict, current: dict) -> dict:
         else:
             raise UserError(f'There is no setting called "{key}".')
     return checked
+
+
+def check_image_settings(values: dict) -> dict:
+    """The values in the form in which they are stored, or a UserError that
+    names the setting."""
+    for key, value in values.items():
+        if key not in _IMAGE_SPEC:
+            raise UserError(f'There is no image setting called "{key}".')
+        _check(_IMAGE_SPEC[key], value)
+    complete = imaging.normalize_params(values)  # makes some sizes odd
+    return {key: complete[key] for key in values}
 
 
 def _check(spec: dict, value):
@@ -39,7 +51,7 @@ def _check(spec: dict, value):
             raise UserError(f"{name} must be on or off.")
         return value
     if kind == "choice":
-        if value not in spec["choices"]:
+        if isinstance(value, bool) or value not in spec["choices"]:
             choices = ", ".join(str(choice) or "empty" for choice in spec["choices"])
             raise UserError(f"{name} must be one of these: {choices}.")
         return value
@@ -68,7 +80,8 @@ def _try_pattern(name: str, pattern: str) -> None:
 
 
 def _check_number(spec: dict, name: str, value):
-    if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
+    if (isinstance(value, bool) or not isinstance(value, (int, float))
+            or isinstance(value, float) and not math.isfinite(value)):
         raise UserError(f"{name} must be a number.")
     if spec["type"] == "int":
         if value != int(value):

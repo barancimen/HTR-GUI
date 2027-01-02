@@ -416,11 +416,11 @@ def test_preprocessing_layers(api, ids):
     document_id = page(api, ids[0])["document_id"]
     api.put("/api/settings", json={"preprocess": {"gamma": 1.5, "sharpen": 1}})
     answer = api.patch(f"/api/documents/{document_id}",
-                       json={"preprocess": {"gamma": 2, "rotate": 90, "unknown": 1}})
+                       json={"preprocess": {"gamma": 2, "rotate": 90.0}})
     assert answer.json()["preprocess"] == {"gamma": 2.0, "rotate": 90}
-    patch(api, ids[0], preprocess={"gamma": 99})
+    patch(api, ids[0], preprocess={"gamma": 3})
     layers = page(api, ids[0])["preprocess"]
-    assert layers["page"] == {"gamma": 3.0}  # clamped
+    assert layers["page"] == {"gamma": 3.0}
     assert layers["document"] == {"gamma": 2.0, "rotate": 90}
     assert layers["global"]["gamma"] == 1.5
     effective = layers["effective"]
@@ -428,6 +428,33 @@ def test_preprocessing_layers(api, ids):
     assert set(effective) == set(defaults.DEFAULT_PREPROCESS)
     assert patch(api, ids[0], preprocess=None).json()["preprocess"]["effective"]["gamma"] == 2.0
     assert patch(api, ids[0], preprocess={}).json()["preprocess"]["page"] is None
+
+
+@pytest.mark.parametrize("key, value", [
+    ("gamma", 99), ("gamma", 10 ** 400), ("gamma", 0), ("gamma", "2"), ("gamma", None), ("gamma", True), ("denoise", 1.5),
+    ("rotate", 45), ("rotate", False), ("rotate", [90]), ("clahe", 1), ("nonsense", 1)])
+def test_bad_image_settings_are_refused(api, ids, key, value):
+    before = page(api, ids[0])["preprocess"]
+    values = {"sharpen": 1, key: value}
+    label = next((entry["label"] for entry in defaults.PREPROCESS_SPEC if entry["key"] == key), key)
+    for answer in (patch(api, ids[0], style="new", preprocess=values),
+                   api.post("/api/pages/bulk", json={"page_ids": ids, "preprocess": values}),
+                   api.patch(f"/api/documents/{page(api, ids[0])['document_id']}", json={"preprocess": values}),
+                   api.put("/api/settings", json={"preprocess": values})):
+        assert label in refused(answer)
+    assert (page(api, ids[0])["preprocess"], page(api, ids[0])["style"]) == (before, "")
+    # A preview of unsaved values still shows what it can.
+    url = f"/api/pages/{ids[3]}/image"
+    assert api.get(url, params={"params": json.dumps(values)}).status_code == 200
+
+
+def test_every_value_the_controls_allow_is_accepted(api, ids):
+    for pick in ("min", "max"):
+        values = {entry["key"]: entry.get(pick, entry.get("choices", [True])[-1])
+                  for entry in defaults.PREPROCESS_SPEC}
+        stored = patch(api, ids[0], preprocess=values).json()["preprocess"]["page"]
+        assert stored == values
+        assert patch(api, ids[0], preprocess=stored).json()["preprocess"]["page"] == stored
 
 
 def test_images(api, ids, folders):
@@ -543,11 +570,10 @@ def test_settings(api, folders):
     assert settings["library_dir"] == str(folders["library"])
     changed = api.put("/api/settings", json={
         "temperature": 1, "max_output_tokens": None, "concurrency": 2.0,
-        "preprocess": {"gamma": 50, "flatten_kernel": 30, "nonsense": 1}}).json()["values"]
+        "preprocess": {"gamma": 3, "flatten_kernel": 30}}).json()["values"]
     assert (changed["temperature"], changed["max_output_tokens"], changed["concurrency"]) == (1, None, 2)
     assert changed["preprocess"]["gamma"] == 3
     assert changed["preprocess"]["flatten_kernel"] % 2 == 1
-    assert "nonsense" not in changed["preprocess"]
     assert changed["preprocess"]["clahe"] is True
     assert defaults.DEFAULT_PREPROCESS["gamma"] == 1.0
 
@@ -561,7 +587,7 @@ def test_sliders_reach_their_largest_value():
 
 @pytest.mark.parametrize("key, value", [
     ("nonsense", 1), ("model", ""), ("model", 3), ("model", None), ("concurrency", 0),
-    ("concurrency", 1.5), ("concurrency", "3"), ("concurrency", True), ("temperature", 3),
+    ("concurrency", 1.5), ("concurrency", 10 ** 400), ("concurrency", "3"), ("concurrency", True), ("temperature", 3),
     ("thinking_level", "huge"), ("examples_prefer_same_style", 1), ("uncertain_regex", "("),
     ("uncertain_regex", "a*"), ("uncertain_regex", "a{99999999999999999999}"),
     ("uncertain_regex", "(" * 5000 + ")" * 5000), ("preprocess", None), ("library_dir", "run.sh")])

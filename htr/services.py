@@ -4,10 +4,9 @@ import json
 import sqlite3
 from pathlib import Path
 
-from . import db, defaults, imaging, library, textops
+from . import db, imaging, library, textops, validation
 from .errors import UserError, not_found
 
-PREPROCESS_KEYS = set(defaults.DEFAULT_PREPROCESS)
 NO_STYLE = "__none__"
 
 # A page that may be sent to the model as an example.
@@ -54,12 +53,9 @@ def scan_path(page: sqlite3.Row, settings: dict) -> Path:
 
 # --- Preprocessing parameters -----------------------------------------------
 
-def clean_overrides(params: dict | None) -> dict | None:
-    """Keep the known keys of `params`, with valid values. Empty gives None."""
-    if not params:
-        return None
-    normalized = imaging.normalize_params(params)
-    return {key: normalized[key] for key in params if key in PREPROCESS_KEYS} or None
+def check_overrides(params: dict | None) -> dict | None:
+    """The values to store for a page or a document. Empty gives None."""
+    return validation.check_image_settings(params) if params else None
 
 
 def effective_params(page: sqlite3.Row, document: sqlite3.Row, settings: dict) -> dict:
@@ -209,7 +205,7 @@ def _update_simple_fields(conn, page_ids: list[int], changes: dict) -> None:
     if "is_example" in changes:
         values["is_example"] = int(changes["is_example"])
     if "preprocess" in changes:
-        values["preprocess"] = db.dumps(clean_overrides(changes["preprocess"]))
+        values["preprocess"] = db.dumps(check_overrides(changes["preprocess"]))
     for column, value in values.items():
         conn.execute(f"UPDATE pages SET {column} = ? WHERE id IN (SELECT value FROM json_each(?))",
                      (value, json.dumps(page_ids)))
