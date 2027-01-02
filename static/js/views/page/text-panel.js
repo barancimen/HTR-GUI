@@ -72,8 +72,7 @@ export function createTextPanel(ctx) {
   };
   const corrected = pageCheckbox(async (checked) => {
     await flush();
-    const status = checked ? 'corrected' : 'transcribed';
-    ctx.setDetail(await patch(`/pages/${ctx.id}`, { status }));
+    await setStatus(checked ? 'corrected' : 'transcribed');
   });
   const correctedHint = h('span', { class: 'hint corrected-hint' },
     'Make this the current version first.');
@@ -316,6 +315,12 @@ export function createTextPanel(ctx) {
     }
   }
 
+  // Another version may be the current one by now. The status is meant for the
+  // version that is shown.
+  async function setStatus(status) {
+    ctx.setDetail(await patch(`/pages/${ctx.id}`, { current_version_id: version.id, status }));
+  }
+
   async function setCurrent() {
     await flush();
     const wasCorrected = ctx.detail.status === 'corrected';
@@ -466,9 +471,7 @@ export function createTextPanel(ctx) {
         return false;
       }
       await flush();
-      if (ctx.detail.status !== 'corrected') {
-        ctx.setDetail(await patch(`/pages/${ctx.id}`, { status: 'corrected' }));
-      }
+      await setStatus('corrected');
       return true;
     },
 

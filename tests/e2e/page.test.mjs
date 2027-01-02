@@ -336,6 +336,29 @@ test('shows differences in place of the editor', async () => {
   assert.match(await page.locator('.diff del').first().textContent(), /^red$/);
 });
 
+test('marks the version that is shown as corrected, also when another one became current', async () => {
+  const id = takePage();
+  const shownVersion = (await detailOf(id)).current_version_id;
+  const state = async () => {
+    const { status, current_version_id: current } = await detailOf(id);
+    return [status, current];
+  };
+  await open(id);
+  await app.api('POST', `/pages/${id}/versions`, { text: 'Never seen.' });
+  await page.check('.corrected input');
+  await until(async () => (await state())[0] === 'corrected', 'not corrected');
+  assert.deepEqual(await state(), ['corrected', shownVersion]);
+
+  await app.api('PATCH', `/pages/${id}`, { status: 'transcribed' });
+  await page.reload();
+  await page.waitForSelector('.cm-focused');
+  await app.api('POST', `/pages/${id}/versions`, { text: 'Not seen either.' });
+  await page.waitForTimeout(700);
+  await page.keyboard.press('Control+Enter');
+  await until(async () => (await state())[0] === 'corrected', 'not corrected');
+  assert.deepEqual(await state(), ['corrected', shownVersion]);
+});
+
 test('measures other versions against the corrected one', async () => {
   const id = takePage();
   const corrected = (await detailOf(id)).current_version_id;
