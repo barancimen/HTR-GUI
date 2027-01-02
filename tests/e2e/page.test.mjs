@@ -22,7 +22,8 @@ before(async () => {
   }
   const documents = await app.seed();
   const details = await Promise.all(documents.map(({ id }) => app.api('GET', `/documents/${id}`)));
-  pageIds = details.flatMap((document) => document.pages.map(({ id }) => id));
+  // Some tests go to the previous page, and the very first page has none.
+  pageIds = details.flatMap((document) => document.pages.map(({ id }) => id)).slice(1);
   browser = await openBrowser();
 });
 after(async () => {
@@ -478,11 +479,14 @@ test('shows why a transcription failed', async () => {
   const id = takePage();
   const { text } = await app.api('GET', '/prompt');
   await app.api('PUT', '/prompt', { text: 'FAKE_ERROR' });
-  await open(id);
-  await click('.transcribe-again');
-  await page.locator('.job-state.error', { hasText: 'made-up error' }).waitFor();
-  assert.ok(await page.isEnabled('.transcribe-again'));
-  await app.api('PUT', '/prompt', { text });
+  try {
+    await open(id);
+    await click('.transcribe-again');
+    await page.locator('.job-state.error', { hasText: 'made-up error' }).waitFor();
+    assert.ok(await page.isEnabled('.transcribe-again'));
+  } finally {
+    await app.api('PUT', '/prompt', { text });
+  }
 });
 
 test('copies and deletes versions, and starts with an empty text', async () => {

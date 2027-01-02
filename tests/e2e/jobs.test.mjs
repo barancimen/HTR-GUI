@@ -30,12 +30,16 @@ async function press(name, message) {
 }
 
 test('failed pages are listed with links and can be tried again', async () => {
-  const { default_text: original } = await app.api('GET', '/prompt');
+  const { text: original } = await app.api('GET', '/prompt');
   await app.api('PUT', '/prompt', { text: 'FAKE_ERROR' });
-  await app.api('POST', '/transcribe', { all_new: true });
-  await page.locator('.jobs-running a').first().waitFor();
-  assert.match(await page.locator('.jobs-running a').first().getAttribute('href'), /^#\/page\/\d+$/);
-  await app.waitForQueue();
+  try {
+    await app.api('POST', '/transcribe', { all_new: true });
+    await page.locator('.jobs-running a').first().waitFor();
+    assert.match(await page.locator('.jobs-running a').first().getAttribute('href'), /^#\/page\/\d+$/);
+    await app.waitForQueue();
+  } finally {
+    await app.api('PUT', '/prompt', { text: original });
+  }
   await waitForCount('error', total);
   assert.equal(await page.locator('.jobs-errors tbody tr').count(), total);
   const { errors } = await app.api('GET', '/jobs');
@@ -55,7 +59,6 @@ test('failed pages are listed with links and can be tried again', async () => {
   await page.waitForTimeout(4500);
   assert.equal(await page.evaluate(() => window.changes), 0);
 
-  await app.api('PUT', '/prompt', { text: original });
   await press('Try the failed pages again', `${total} failed pages were put back in the queue.`);
   await app.waitForQueue();
   await waitForCount('done', total);
@@ -64,7 +67,7 @@ test('failed pages are listed with links and can be tried again', async () => {
 });
 
 test('pages can be sent as a batch', async () => {
-  page.setDefaultTimeout(8000);
+  const { counts: before } = await app.api('GET', '/jobs');
   await page.goto(app.baseUrl + '/#/');
   const row = page.locator('.document-row', { hasText: 'notebook-2019.pdf' });
   const id = await row.getAttribute('data-document-id');
@@ -76,7 +79,7 @@ test('pages can be sent as a batch', async () => {
   assert.equal((await request).postDataJSON().batch, true);
   await page.goto(app.baseUrl + '/#/jobs');
   await app.waitForQueue();
-  await waitForCount('done', total + 4);
+  await waitForCount('done', before.done + 4);
   assert.ok(await page.locator('.batches').isHidden());
 
   // The choice is remembered.
@@ -86,7 +89,12 @@ test('pages can be sent as a batch', async () => {
 });
 
 test('pages in batches are counted on their own', async () => {
-  const jobs = await app.api('GET', '/jobs');
+  // Without what the tests before this one have left in the queue.
+  const real = await app.api('GET', '/jobs');
+  const jobs = {
+    ...real, counts: Object.fromEntries(Object.keys(real.counts).map((key) => [key, 0])),
+    running: [], errors: [], batches: [],
+  };
   const batch = (id, status) => ({
     id, status, error: null, created_at: '2026-11-20T09:30:00+00:00', sent_at: '2026-11-20T09:30:00+00:00', pages: 200,
   });
