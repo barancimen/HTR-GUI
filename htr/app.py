@@ -407,10 +407,10 @@ def get_credential():
 @api.put("/credential")
 def put_credential(body: CredentialBody):
     try:
-        gemini.save_api_key(body.api_key)
+        used = gemini.save_api_key(body.api_key)
     except gemini.GeminiError as error:
         raise UserError(str(error)) from error
-    return gemini.credential_status()
+    return {**gemini.credential_status(), "used": used}
 
 
 @api.get("/search")

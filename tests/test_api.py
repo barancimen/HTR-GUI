@@ -642,8 +642,12 @@ def test_credential(api, folders, monkeypatch):
     refused(api.put("/api/credential", json={"api_key": " "}))
     refused(api.put("/api/credential", json={"api_key": "two words"}))
     answer = api.put("/api/credential", json={"api_key": "made-up-value"}).json()
-    assert answer["configured"] is True
+    assert answer == {"configured": True, "source": "env_file", "used": True}
     assert "made-up-value" in folders["env"].read_text()
+    # A key from the environment comes before the saved one.
+    monkeypatch.setenv("GEMINI_API_KEY", "another-made-up-value")
+    answer = api.put("/api/credential", json={"api_key": "made-up-value-2"}).json()
+    assert answer == {"configured": True, "source": "environment", "used": False}
 
 
 # --- Search and export ------------------------------------------------------
