@@ -27,6 +27,11 @@ const routes = [
   { pattern: /^\/jobs$/, name: 'jobs', module: './views/jobs.js' },
 ];
 
+const TITLES = {
+  documents: 'Documents', examples: 'Examples', search: 'Search',
+  prompt: 'Prompt', settings: 'Settings', jobs: 'Queue',
+};
+
 const main = document.getElementById('app-main');
 keepSelectWidths(main);
 setUpThemeButton(document.getElementById('theme-button'));
@@ -68,8 +73,13 @@ async function navigate() {
 
   clear(main);
   for (const link of document.querySelectorAll('#app-nav a')) {
-    link.classList.toggle('active', Boolean(route) && link.dataset.route === route.name);
+    const active = Boolean(route) && link.dataset.route === route.name;
+    link.classList.toggle('active', active);
+    if (active) link.setAttribute('aria-current', 'page');
+    else link.removeAttribute('aria-current');
   }
+  // A view may choose a more exact title when it is mounted.
+  document.title = (route ? TITLES[route.name] + ' - ' : '') + 'Handwriting transcription';
   if (!route) {
     main.appendChild(h('p', null, 'This page does not exist.'));
     return;

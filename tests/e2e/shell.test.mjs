@@ -79,3 +79,16 @@ test('a view that could not be loaded can be tried again', async () => {
   assert.ok(page.problems.length > 0);
   page.problems.length = 0;
 });
+
+test('the menu and the title say which view is open', async () => {
+  for (const [hash, title, entry] of [
+    ['#/jobs', 'Queue - Handwriting transcription', 'jobs'],
+    ['#/nothing', 'Handwriting transcription', null],
+    ['#/', 'Documents - Handwriting transcription', 'documents'],
+  ]) {
+    await go(hash);
+    await page.waitForFunction((wanted) => document.title === wanted, title);
+    assert.deepEqual(await page.locator('#app-nav [aria-current=page]')
+      .evaluateAll((links) => links.map((link) => link.dataset.route)), entry ? [entry] : []);
+  }
+});
