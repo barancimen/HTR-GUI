@@ -164,7 +164,10 @@ def save_api_key(api_key: str) -> bool:
             f.write("\n".join(lines) + "\n")
         os.replace(temp, path)
         _load_env()
-        return not _uses_vertex() and os.environ["GEMINI_API_KEY"].strip() == api_key
+        used = not _uses_vertex() and os.environ["GEMINI_API_KEY"].strip() == api_key
+    from . import jobs  # which needs this module
+    jobs.key_changed()
+    return used
 
 
 def _get_client():

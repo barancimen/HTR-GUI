@@ -9,6 +9,7 @@ Jobs with batch = 1 are sent through the Batch API instead, by batch.py.
 
 import asyncio
 import logging
+import time
 
 from . import config, db, gemini, imaging, lock, services, textops
 from .errors import UserError
@@ -18,10 +19,48 @@ log = logging.getLogger(__name__)
 # How often the dispatcher looks at the queue when nobody wakes it.
 POLL_SECONDS = 5
 
+# The wait after an error that every page would get, such as a used up quota.
+# It doubles with every failed try.
+PAUSE_SECONDS = 30
+MAX_PAUSE_SECONDS = 600
+
 # The settings that are stored with every version the model writes.
 _MODEL_SETTINGS = ("model", "thinking_level", "media_resolution", "example_media_resolution",
                    "temperature", "max_output_tokens", "max_examples",
                    "examples_prefer_same_style", "pdf_dpi")
+
+
+# --- The pause after an error that every page would get ----------------------
+
+# note is None while there is no pause. In a pause, one page is tried whenever
+# `until` has passed, and the first answer from Gemini ends the pause.
+_pause = {"note": None, "until": 0.0, "seconds": 0}
+
+
+def _start_pause(error: gemini.GeminiError) -> None:
+    if _pause["note"] is None or time.monotonic() >= _pause["until"]:
+        _pause["seconds"] = min(_pause["seconds"] * 2 or PAUSE_SECONDS, MAX_PAUSE_SECONDS)
+        _pause["until"] = time.monotonic() + _pause["seconds"]
+    _pause["note"] = f"The queue is paused, and the app tries one page again every few minutes. {error}"
+
+
+def _end_pause() -> None:
+    _pause.update(note=None, until=0.0, seconds=0)
+
+
+def key_changed() -> None:
+    """Try at once whether the new key works."""
+    _pause.update(until=0.0, seconds=0)
+    runner.wake()
+
+
+def pause_note() -> str | None:
+    """Why pages are waiting although nothing is wrong with them."""
+    if db.one_row("SELECT 1 FROM jobs WHERE status = 'queued' AND batch = 0 LIMIT 1") is None:
+        return None
+    if not gemini.credential_status()["configured"]:
+        return "The pages are waiting, because no Gemini API key is set. Add one on the settings page."
+    return _pause["note"]
 
 
 # --- Changing the queue (called from any thread) ----------------------------
@@ -43,6 +82,8 @@ def enqueue(page_ids: list[int], priority: int = 0, batch: bool = False) -> list
                 # wait for a batch.
                 conn.execute("UPDATE jobs SET priority = MAX(priority, ?), batch = 0 "
                              "WHERE page_id = ? AND status = 'queued'", (priority, page_id))
+    if not batch:
+        _pause["until"] = 0.0  # somebody is waiting for these pages
     runner.wake()
     return job_ids
 
@@ -84,6 +125,10 @@ def _claim(running: int) -> dict | None:
     if running >= db.get_settings()["concurrency"]:
         return None
     if db.one_row("SELECT 1 FROM jobs WHERE status = 'queued' AND batch = 0 LIMIT 1") is None:
+        return None
+    if _pause["note"] and (running or time.monotonic() < _pause["until"]):
+        return None
+    if not gemini.credential_status()["configured"]:
         return None
     with db.tx() as conn:
         row = conn.execute("SELECT id, page_id FROM jobs WHERE status = 'queued' AND batch = 0 "
@@ -147,12 +192,28 @@ def _fail(job: dict, error: Exception) -> None:
                      (message, db.now(), job["id"]))
 
 
+def _put_back(job: dict) -> None:
+    with db.tx() as conn:
+        conn.execute("UPDATE jobs SET status = 'queued', started_at = NULL WHERE id = ?", (job["id"],))
+
+
 async def _run_job(job: dict) -> None:
+    started_in_pause = _pause["note"] is not None
     try:
         request, facts = await asyncio.to_thread(_prepare, job["page_id"])
         result = await gemini.transcribe(**request)
+        if started_in_pause:
+            _end_pause()
         await asyncio.to_thread(_finish, job, result, facts)
     except Exception as error:
+        if isinstance(error, gemini.GeminiError) and error.account:
+            log.warning("The queue is paused: %s", error)
+            _start_pause(error)
+            try:
+                await asyncio.to_thread(_put_back, job)
+            except Exception:
+                log.exception("Job %s could not be put back into the queue", job["id"])
+            return
         if not isinstance(error, (gemini.GeminiError, UserError)):
             log.exception("Job %s failed", job["id"])
         try:
@@ -173,6 +234,7 @@ class Runner:
     async def start(self) -> None:
         from . import batch  # which needs this module
         lock.take()
+        _end_pause()
         await asyncio.to_thread(_recover)
         await asyncio.to_thread(batch.recover)
         self._loop, self._event = asyncio.get_running_loop(), asyncio.Event()

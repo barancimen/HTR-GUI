@@ -270,6 +270,68 @@ def test_model_version_of_a_corrected_page_is_only_measured(library_client, page
     assert page["versions"][0]["cer"] == 0 and page["versions"][1]["cer"] > 0
 
 
+def wait_until(condition, timeout=15):
+    deadline = time.monotonic() + timeout
+    while not condition():
+        assert time.monotonic() < deadline
+        time.sleep(0.02)
+
+
+def test_error_of_the_account_pauses_the_queue(library_client, page_ids, wait_for_jobs, monkeypatch):
+    real, calls, broken = gemini.transcribe, [], True
+
+    async def transcribe(**kwargs):
+        calls.append(1)
+        if broken:
+            raise gemini.GeminiError("The quota is used up.", retryable=True, account=True)
+        return await real(**kwargs)
+    monkeypatch.setattr(gemini, "transcribe", transcribe)
+    library_client.put("/api/settings", json={"concurrency": 2})
+    library_client.post("/api/transcribe", json={"page_ids": page_ids[:4]})
+    wait_until(lambda: jobs.pause_note() and statuses() == ["queued"] * 4)
+    assert "The quota is used up." in jobs.pause_note()
+    tried = len(calls)
+    assert 1 <= tried <= 2
+    jobs.runner.wake()
+    time.sleep(0.3)
+    assert len(calls) == tried  # the pause is not over yet
+
+    library_client.post("/api/transcribe", json={"page_ids": page_ids[4:5], "priority": True})
+    wait_until(lambda: len(calls) == tried + 1 and statuses() == ["queued"] * 5)
+    time.sleep(0.3)
+    assert (len(calls), jobs._pause["seconds"]) == (tried + 1, 60)  # only one page, then a longer wait
+
+    broken = False
+    gemini.save_api_key("new-key")
+    assert wait_for_jobs()["counts"]["done"] == 5
+    assert jobs.pause_note() is None and jobs._pause["note"] is None
+
+
+def test_pause_grows_up_to_a_limit(monkeypatch):
+    error = gemini.GeminiError("no", account=True)
+    jobs._end_pause()
+    waits = []
+    for _ in range(7):
+        jobs._start_pause(error)
+        jobs._start_pause(error)  # from a page that was under way at the same time
+        waits.append(jobs._pause["seconds"])
+        jobs._pause["until"] = 0.0
+    jobs._end_pause()
+    assert waits == [30, 60, 120, 240, 480, 600, 600]
+
+
+def test_pages_wait_for_a_key(idle_pages, folders, monkeypatch):
+    monkeypatch.delenv("HTR_FAKE_MODEL")
+    jobs.enqueue(idle_pages[:1])
+    assert jobs._claim(0) is None
+    assert "no Gemini API key" in jobs.pause_note()
+    folders["env"].write_text("GEMINI_API_KEY=made-up\n")
+    assert jobs.pause_note() is None
+    assert jobs._claim(0)["page_id"] == idle_pages[0]
+    folders["env"].unlink()
+    gemini.credential_status()  # takes the key out of the environment again
+
+
 def test_what_to_transcribe(library_client, scans, page_ids, wait_for_jobs):
     post = lambda **body: library_client.post("/api/transcribe", json=body)
     document_id = library_client.get("/api/documents").json()[0]["id"]
