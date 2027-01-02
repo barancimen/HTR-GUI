@@ -296,15 +296,20 @@ def _put_back(batch_id: int) -> None:
         conn.execute("DELETE FROM batches WHERE id = ?", (batch_id,))
 
 
-def _close(batch_id: int, status: str, error: str | None = None, page_error: str | None = None) -> None:
-    """End a batch. Pages that got no answer get the same end."""
+def _close(batch_id: int, status: str, error: str | None = None, page_error: str | None = None,
+           only_if: str | None = None) -> bool:
+    """End a batch. Pages that got no answer get the same end. With only_if,
+    nothing happens when the batch is in another state by now."""
     now = db.now()
     with db.tx() as conn:
+        if only_if and _status(batch_id) != only_if:
+            return False
         conn.execute("UPDATE jobs SET status = ?, error = ?, finished_at = ? "
                      "WHERE batch_id = ? AND status = 'running'",
                      ("cancelled" if status == "cancelled" else "error", page_error or error, now, batch_id))
         conn.execute("UPDATE batches SET status = ?, error = ?, finished_at = ? WHERE id = ?",
                      (status, error, now, batch_id))
+        return True
 
 
 def _status(batch_id: int) -> str | None:
@@ -369,8 +374,7 @@ def _send_next() -> bool:
             _put_back(batch["id"])
             return False
         if not written:
-            if _status(batch["id"]) == "preparing":
-                _close(batch["id"], "error", "None of its pages could be prepared.")
+            _close(batch["id"], "error", "None of its pages could be prepared.", only_if="preparing")
             return True
         name, _ = google.upload(path, "application/jsonl")
         files.append(name)
@@ -501,7 +505,7 @@ def _store(batch, content: bytes) -> None:
 
 
 def _follow() -> None:
-    for batch in db.all_rows("SELECT * FROM batches WHERE status IN ('sending', 'waiting', 'cancelling')"):
+    for batch in db.all_rows(f"SELECT * FROM batches WHERE status IN {OPEN} AND status != 'preparing'"):
         if _stopping.is_set():
             return
         try:
@@ -529,12 +533,12 @@ def require_support() -> None:
 
 
 def cancel(batch_id: int) -> None:
+    if _close(batch_id, "cancelled", only_if="preparing"):
+        return
     batch = db.one_row("SELECT * FROM batches WHERE id = ?", (batch_id,))
     if batch is None:
         raise not_found("batch")
-    if batch["status"] == "preparing":
-        _close(batch_id, "cancelled")
-    elif batch["status"] == "sending":
+    if batch["status"] == "sending":
         raise UserError("This batch is just being sent. Try again in a few minutes.")
     elif batch["status"] == "waiting":
         try:
@@ -553,7 +557,7 @@ def cancel(batch_id: int) -> None:
 def summary() -> dict:
     rows = db.all_rows(
         "SELECT b.id, b.status, b.error, b.created_at, b.sent_at, COUNT(j.id) AS pages FROM batches b "
-        "LEFT JOIN jobs j ON j.batch_id = b.id WHERE b.status IN ('preparing', 'sending', 'waiting', 'cancelling') "
+        f"LEFT JOIN jobs j ON j.batch_id = b.id WHERE b.status IN {OPEN} "
         "GROUP BY b.id ORDER BY b.id")
     waiting = db.one_row("SELECT COUNT(*) AS n FROM jobs WHERE status = 'queued' AND batch = 1")["n"]
     return {"batches": [dict(row) for row in rows], "batch_note": _hold["note"] if waiting else None}

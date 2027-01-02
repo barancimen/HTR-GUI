@@ -11,6 +11,7 @@ from google import genai
 from google.genai import errors, types
 
 from htr import batch, config, db, gemini, jobs, library, services
+from htr.errors import UserError
 
 
 class Remote(batch.FakeGoogle):
@@ -384,6 +385,34 @@ def test_cancelling(pages, remote):
     assert batch_rows()[0]["status"] == "cancelling"
     batch._work()
     assert (batch_rows()[0]["status"], statuses()) == ("cancelled", ["cancelled"] * 2)
+
+
+def test_cancelling_at_the_moment_of_sending(pages, remote, monkeypatch):
+    jobs.enqueue(pages[:1], batch=True)
+    batch_id = batch._collect()["id"]
+    real = batch._close
+
+    def close(*args, **kwargs):  # the sending thread gets there first
+        with db.tx() as conn:
+            conn.execute("UPDATE batches SET status = 'sending'")
+        return real(*args, **kwargs)
+    monkeypatch.setattr(batch, "_close", close)
+    with pytest.raises(UserError, match="just being sent"):
+        batch.cancel(batch_id)
+    assert (batch_rows()[0]["status"], statuses()) == ("sending", ["running"])
+
+
+def test_cancelling_while_pages_are_prepared(pages, remote, monkeypatch):
+    jobs.enqueue(pages[:2], batch=True)
+    real = jobs._prepare
+
+    def prepare(*args):
+        batch.cancel(batch_rows()[0]["id"])
+        return real(*args)
+    monkeypatch.setattr(jobs, "_prepare", prepare)
+    batch._work()
+    assert (batch_rows()[0]["status"], statuses()) == ("cancelled", ["cancelled"] * 2)
+    assert remote.created == []
 
 
 def test_page_wanted_now_leaves_the_batch(pages):
