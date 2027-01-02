@@ -4,8 +4,20 @@ override it through environment variables."""
 import os
 from pathlib import Path
 
+from dotenv import dotenv_values
+
 ROOT = Path(__file__).resolve().parent.parent
 STATIC_DIR = ROOT / "static"
+
+
+def load_env() -> None:
+    """Take the HTR_ variables from the env file, unless they are set already.
+    Called once, before anything else is read: a folder that changed during a
+    run would split the data. gemini.py reads the credentials by itself."""
+    path = env_file()
+    for name, value in (dotenv_values(path) if path.is_file() else {}).items():
+        if name.startswith("HTR_") and value and not os.environ.get(name):
+            os.environ[name] = value
 
 
 def _path(env: str, default: Path) -> Path:
@@ -36,16 +48,16 @@ def default_library_dir() -> Path:
 
 
 def env_file() -> Path:
-    """Holds GEMINI_API_KEY. Never committed."""
+    """Holds GEMINI_API_KEY and other variables. Never committed."""
     return _path("HTR_ENV_FILE", ROOT / ".env")
 
 
 def host() -> str:
-    return os.environ.get("HTR_HOST", "127.0.0.1")
+    return os.environ.get("HTR_HOST") or "127.0.0.1"
 
 
 def port() -> int:
-    return int(os.environ.get("HTR_PORT", "8000"))
+    return int(os.environ.get("HTR_PORT") or "8000")
 
 
 def fake_model() -> bool:

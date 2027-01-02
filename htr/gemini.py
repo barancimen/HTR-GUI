@@ -75,12 +75,13 @@ class GeminiError(Exception):
 # --- Credentials ------------------------------------------------------------
 
 def _load_env() -> None:
-    """Copy the env file into os.environ without overriding variables that were
-    set outside it. Values that came from the file follow later edits to it."""
+    """Copy the credentials in the env file into os.environ without overriding
+    variables that were set outside it. Values that came from the file follow
+    later edits to it. Empty variables count as not set."""
     with _lock:
         path = config.env_file()
         values = dotenv_values(path) if path.is_file() else {}
-        values = {k: v for k, v in values.items() if v is not None}
+        values = {k: v for k, v in values.items() if v and k.startswith(("GEMINI_", "GOOGLE_"))}
         for name, old in list(_from_file.items()):
             if os.environ.get(name) != old:
                 del _from_file[name]  # changed by someone else since
@@ -88,7 +89,7 @@ def _load_env() -> None:
                 del _from_file[name]
                 del os.environ[name]
         for name, value in values.items():
-            if name not in os.environ or name in _from_file:
+            if not os.environ.get(name, "").strip() or name in _from_file:
                 os.environ[name] = value
                 _from_file[name] = value
 
@@ -119,8 +120,9 @@ def credential_status() -> dict:
         return {"configured": True, "source": source}
 
 
-def save_api_key(api_key: str) -> None:
-    global _client, _client_key
+def save_api_key(api_key: str) -> bool:
+    """Store the key in the env file. Returns whether it is used: a key or
+    Vertex AI set in the environment of the app comes first."""
     api_key = api_key.strip()
     if not api_key:
         raise GeminiError("The API key is empty.")
@@ -149,9 +151,8 @@ def save_api_key(api_key: str) -> None:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("\n".join(lines) + "\n")
         os.replace(temp, path)
-        os.environ["GEMINI_API_KEY"] = api_key
-        _from_file["GEMINI_API_KEY"] = api_key
-        _client = _client_key = None
+        _load_env()
+        return not _uses_vertex() and os.environ["GEMINI_API_KEY"].strip() == api_key
 
 
 def _get_client():

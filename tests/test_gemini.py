@@ -8,7 +8,7 @@ import httpx
 import pytest
 from google.genai import errors, types
 
-from htr import defaults, gemini
+from htr import config, defaults, gemini
 
 KEY = "AIzaTestKey-0123456789"
 VARIABLES = ("GEMINI_API_KEY", "GOOGLE_API_KEY", "GOOGLE_GENAI_USE_VERTEXAI",
@@ -327,12 +327,44 @@ def test_environment_wins_over_env_file(env_file):
 def test_save_api_key(env_file):
     env_file.write_text("# note\nOTHER=1\nexport GEMINI_API_KEY='old'\nLAST=2\nGEMINI_API_KEY=old2\n")
     env_file.chmod(0o644)
-    gemini.save_api_key(f"  {KEY}\n")
+    assert gemini.save_api_key(f"  {KEY}\n") is True
     assert env_file.read_text() == f"# note\nOTHER=1\nGEMINI_API_KEY={KEY}\nLAST=2\n"
     assert stat.S_IMODE(env_file.stat().st_mode) == 0o600
     assert list(env_file.parent.iterdir()) == [env_file]
     assert os.environ["GEMINI_API_KEY"] == KEY
     assert gemini.credential_status()["source"] == "env_file"
+
+
+def test_key_from_the_environment_stays_in_use_after_saving(env_file):
+    os.environ["GEMINI_API_KEY"] = "outside"
+    assert gemini.save_api_key(KEY) is False
+    assert env_file.read_text() == f"GEMINI_API_KEY={KEY}\n"
+    assert os.environ["GEMINI_API_KEY"] == "outside"
+    assert gemini.credential_status()["source"] == "environment"
+    os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "true"
+    assert gemini.save_api_key("outside") is False
+
+
+def test_empty_variable_counts_as_not_set(env_file):
+    os.environ["GEMINI_API_KEY"] = ""
+    env_file.write_text("GEMINI_API_KEY=inside\n")
+    assert gemini.credential_status()["source"] == "env_file"
+    assert os.environ["GEMINI_API_KEY"] == "inside"
+    os.environ["GEMINI_API_KEY"] = ""
+    assert gemini.save_api_key(KEY) is True
+
+
+def test_app_variables_are_only_read_at_the_start(env_file, monkeypatch):
+    monkeypatch.setenv("HTR_EXPORT_DIR", "/outside")
+    monkeypatch.setenv("HTR_DATA_DIR", "")
+    monkeypatch.setenv("HTR_PORT", "")
+    env_file.write_text("HTR_DATA_DIR=/inside\nHTR_EXPORT_DIR=/inside\nGEMINI_API_KEY=k\nOTHER_THING=1\n")
+    gemini.credential_status()
+    assert os.environ["GEMINI_API_KEY"] == "k"
+    assert (config.data_dir(), config.port()) == (config.ROOT / "data", 8000)
+    config.load_env()
+    assert (str(config.data_dir()), str(config.export_dir())) == ("/inside", "/outside")
+    assert "OTHER_THING" not in os.environ
 
 
 def test_save_api_key_creates_the_file(env_file):
@@ -354,7 +386,7 @@ def test_client_is_reused_until_the_key_changes(stub):
     run()
     assert [c["api_key"] for c in stub.clients] == [KEY]
     assert stub.clients[0]["http_options"].api_version == "v1beta"
-    gemini.save_api_key("newkey")
+    os.environ["GEMINI_API_KEY"] = "newkey"
     run()
     assert [c["api_key"] for c in stub.clients] == [KEY, "newkey"]
     os.environ["GOOGLE_GENAI_USE_VERTEXAI"] = "true"
