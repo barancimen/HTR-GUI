@@ -14,8 +14,6 @@ UNCERTAIN_REGEX = r"\{\?.*?\?\}"
 # The backend stores    [Illustration: a bicycle | notebook3.pdf | p. 12]
 ILLUSTRATION_WORD = "Illustration"
 
-BLANK_PAGE_TEXT = "[Blank page]"
-
 # The text sent with every page image, examples included.
 USER_INSTRUCTION = "Transcribe this page."
 
@@ -176,17 +174,21 @@ SETTINGS_SPEC = [
     {"key": "max_examples", "label": "Largest number of example pages sent with a request",
      "type": "int", "min": 0, "max": 50, "step": 1},
     {"key": "examples_prefer_same_style",
-     "label": "Send examples with the same style as the page first", "type": "bool"},
+     "label": "Prefer examples with the same style as the page", "type": "bool"},
     {"key": "concurrency", "label": "Requests sent at the same time",
-     "type": "int", "min": 1, "max": 32, "step": 1},
+     "type": "int", "min": 1, "max": 32, "step": 1,
+     "help": "This does not apply to batches."},
     {"key": "max_retries", "label": "Retries after a failed request",
-     "type": "int", "min": 0, "max": 10, "step": 1},
+     "type": "int", "min": 0, "max": 10, "step": 1,
+     "help": "This does not apply to batches."},
     {"key": "request_timeout_s", "label": "Request timeout in seconds",
-     "type": "int", "min": 10, "max": 900, "step": 10},
+     "type": "int", "min": 10, "max": 900, "step": 10,
+     "help": "This does not apply to batches."},
     {"key": "pdf_dpi", "label": "Resolution for PDF pages that are not scans (DPI)",
      "type": "int", "min": 72, "max": 600, "step": 1,
      "help": "A scanned page is read at the resolution of the scan itself."},
     {"key": "uncertain_regex", "label": "Pattern that marks uncertain text", "type": "text",
      "help": "A regular expression that works in both Python and JavaScript. "
+             "In it, \\w stands only for the letters a to z, digits and _. "
              "Change it only together with the prompt."},
 ]
