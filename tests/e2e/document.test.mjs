@@ -166,3 +166,24 @@ test('many pages are only sent after a question that says how many and at which 
   await page.unroute(`**/api/documents/${doc.id}`);
   assert.deepEqual(page.problems, []);
 });
+
+test('the view is still followed after a reload failed, and opens without the names of styles', async () => {
+  const address = `**/api/documents/${doc.id}`;
+  await page.route('**/api/styles', (route) => route.abort());
+  await manyPages(() => ({ job_status: 'queued' }));
+  await openDocument();
+  await page.unroute(address);
+
+  await page.route('**/api/pages/bulk', (route) => route.fulfill({ json: { updated: 1 } }));
+  await page.route(address, (route) => route.abort());
+  await page.locator('.page-grid .page-checkbox').first().check();
+  const failed = page.waitForEvent('requestfailed', (request) => request.url().endsWith('/documents/' + doc.id));
+  await page.locator('.use-examples-button').click();
+  await failed;
+  await page.unroute(address);
+  // The next round shows the five pages that there really are.
+  await page.waitForFunction(() => document.querySelectorAll('.page-grid .page-cell').length === 5);
+  await page.unroute('**/api/pages/bulk');
+  await page.unroute('**/api/styles');
+  page.problems.length = 0; // the browser notes every failed request
+});

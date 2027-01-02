@@ -168,7 +168,14 @@ export async function mount(container, { params }) {
   async function load() {
     const mine = ++request;
     clearTimeout(timer);
-    const loaded = await get(url);
+    let loaded;
+    try {
+      loaded = await get(url);
+    } catch (error) {
+      // Nothing follows a view that could not be opened.
+      if (doc && !closed && mine === request) schedule();
+      throw error;
+    }
     if (closed || mine !== request) return;
     doc = loaded;
     show();
@@ -185,13 +192,13 @@ export async function mount(container, { params }) {
         if (closed) return;
         if (!pollFailed) toast(error.message, 'error');
         pollFailed = true;
-        schedule();
       }
     }, POLL_MS);
   }
 
+  // They are only suggestions, so the view works without them.
   async function loadStyles() {
-    const styles = await get('/styles');
+    const styles = await get('/styles').catch(() => []);
     styleList.replaceChildren(...styles.map((value) => h('option', { value })));
   }
 
