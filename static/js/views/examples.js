@@ -2,6 +2,7 @@
 // which corrected pages are sent along with every request to help it.
 
 import { get, patch, post } from '../api.js';
+import { createBatchChoice } from '../batch-choice.js';
 import { attempt, clear, formatPercent, h, toast } from '../dom.js';
 import { choosePages, countPages, sortStyles, styleLabel, summarizeStyles } from './examples/model.js';
 import { createPageTable } from './examples/page-table.js';
@@ -89,6 +90,7 @@ export async function mount(container) {
     action('Send again to measure the error rate', sendAgain),
   ];
   const [useButton, stopButton, styleButton, sendButton] = actions;
+  const batchChoice = createBatchChoice();
 
   const table = createPageTable({
     selected,
@@ -120,7 +122,7 @@ export async function mount(container) {
         h('p', null, useButton, ' ', stopButton),
         h('p', null, h('label', null, 'Style for the selected pages ', bulkStyle), ' ', styleButton,
           ' Leave it empty to remove the style.'),
-        h('p', null, sendButton,
+        h('p', null, sendButton, ' ', batchChoice.element,
           ' This transcribes the selected pages again with the examples you have now, so you can see whether they help.'
           + ' Your corrected text is not replaced.')),
       table.element,
@@ -276,7 +278,7 @@ export async function mount(container) {
     showSelection();
     await attempt(async () => {
       await table.saved();
-      await run([...selected]);
+      if (await run([...selected]) === false) return;
       await load();
       if (!left) arrange();
     });
@@ -291,11 +293,15 @@ export async function mount(container) {
   }
 
   async function sendAgain(ids) {
-    const { queued, skipped } = await post('/transcribe', { page_ids: ids });
+    const sendable = ids.map((id) => pagesById.get(id))
+      .filter((page) => !page.missing && !['queued', 'running'].includes(page.job_status));
+    if (!batchChoice.confirm(sendable.length)) return false;
+    const { queued, skipped } = await post('/transcribe', { page_ids: ids, batch: batchChoice.chosen() });
     changes += 1;
     queueActive = true;
     toast(`${countPages(queued)} will be transcribed again.`
       + (skipped ? ` ${countPages(skipped)} ${skipped === 1 ? 'was' : 'were'} skipped, because the scan is missing or the page is already waiting.` : ''));
+    return true;
   }
 
   // --- Following the queue ---
