@@ -152,8 +152,8 @@ function describeErrorRate(page) {
 }
 
 function describeJob(page) {
-  if (page.job_status === 'queued') return ['Waiting to be transcribed'];
-  if (page.job_status === 'running') return ['Being transcribed now'];
+  if (page.job_status === 'queued') return [page.job_batch ? 'Waiting for a batch' : 'Waiting to be transcribed'];
+  if (page.job_status === 'running') return [page.job_batch ? 'In a batch' : 'Being transcribed now'];
   if (page.job_status === 'error') {
     return [h('a', { href: '#/jobs' }, 'The last transcription failed')];
   }
