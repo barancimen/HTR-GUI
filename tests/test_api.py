@@ -6,7 +6,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from htr import defaults, patterns, services
+from htr import db, defaults, patterns, services
 from tests.conftest import make_pdf, make_png
 
 SUMMARY = {"id", "document_id", "document_name", "page_number", "source_file", "status", "style",
@@ -594,6 +594,19 @@ def test_slow_patterns_are_stopped(api, ids, monkeypatch):
         assert api.put("/api/settings", json={"uncertain_regex": pattern}).status_code == 200
     assert "too long" in refused(api.put("/api/settings", json={"uncertain_regex": slow}))
     assert page(api, ids[0])["uncertain_count"] == 1
+
+
+def test_a_slow_pattern_check_does_not_hold_up_writing(api, ids, monkeypatch):
+    def check(pattern, texts):
+        assert not db.connect().in_transaction
+        return False
+
+    monkeypatch.setattr(patterns, "check_marks", check)
+    answer = api.put("/api/settings", json={"uncertain_regex": "<<.*?>>", "preprocess": {"gamma": 2}})
+    assert answer.json()["values"]["uncertain_regex"] == "<<.*?>>"
+    answer = api.put("/api/settings", json={"preprocess": {"sharpen": 1}})
+    stored = answer.json()["values"]["preprocess"]
+    assert stored == {**defaults.DEFAULT_PREPROCESS, "gamma": 2, "sharpen": 1}
 
 
 def test_credential(api, folders, monkeypatch):

@@ -3,20 +3,21 @@
 import math
 from pathlib import Path
 
-from . import config, db, defaults, imaging, patterns
+from . import config, db, defaults, patterns
 from .errors import UserError
 
 _SPEC = {entry["key"]: entry for entry in defaults.SETTINGS_SPEC}
 
 
 def check_settings(changes: dict, current: dict) -> dict:
-    """Return the values to store, or raise a UserError that names the setting."""
+    """Return the checked values, or raise a UserError that names the setting.
+    "preprocess" holds only the values that were sent."""
     checked = {}
     for key, value in changes.items():
         if key == "preprocess":
             if not isinstance(value, dict):
                 raise UserError('The setting "preprocess" must be a set of image processing values.')
-            checked[key] = imaging.normalize_params({**current["preprocess"], **value})
+            checked[key] = value
         elif key in _SPEC:
             checked[key] = _check(_SPEC[key], value)
             if key == "uncertain_regex" and value not in (current[key], defaults.UNCERTAIN_REGEX):

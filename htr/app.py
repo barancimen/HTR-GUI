@@ -388,8 +388,13 @@ def get_settings():
 
 @api.put("/settings")
 def put_settings(body: dict[str, Any]):
+    # Trying a slow pattern takes seconds, in which others may want to write.
+    values = validation.check_settings(body, db.get_settings())
     with db.tx():
-        db.save_settings(validation.check_settings(body, db.get_settings()))
+        if "preprocess" in values:
+            values["preprocess"] = imaging.normalize_params(
+                {**db.get_settings()["preprocess"], **values["preprocess"]})
+        db.save_settings(values)
     jobs.runner.wake()  # the number of parallel requests may have changed
     return get_settings()
 
