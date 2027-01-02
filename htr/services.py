@@ -198,13 +198,16 @@ def _update_simple_fields(conn, page_ids: list[int], changes: dict) -> None:
 # --- Examples ---------------------------------------------------------------
 
 def select_examples(page: sqlite3.Row, settings: dict) -> list[sqlite3.Row]:
-    """The pages to send along with a request for `page`, sorted by id. Each
-    row has every page column plus document_name and the current text."""
+    """The pages to send along with a request for `page`, sorted by id. Pages
+    of the same style come first, then pages of the same document, then those
+    with the latest corrections. Each row has every page column plus
+    document_name and the current text."""
     style = page["style"] if settings["examples_prefer_same_style"] else ""
     rows = db.all_rows(
         f"SELECT p.*, d.name AS document_name, v.text AS text {_CANDIDATE} AND p.id != ? "
-        "ORDER BY (? != '' AND p.style = ?) DESC, p.id LIMIT ?",
-        (page["id"], style, style, settings["max_examples"]))
+        "ORDER BY (? != '' AND p.style = ?) DESC, p.document_id = ? DESC, v.updated_at DESC, v.id DESC "
+        "LIMIT ?",
+        (page["id"], style, style, page["document_id"], settings["max_examples"]))
     return sorted(rows, key=lambda row: row["id"])
 
 

@@ -1,5 +1,6 @@
 import io
 import json
+import time
 
 import numpy as np
 import pytest
@@ -334,7 +335,7 @@ def test_images(api, ids, folders):
     url = f"/api/pages/{ids[3]}/image"
     response = api.get(url)
     assert image(response).size == (160, 120)
-    assert response.headers["cache-control"] == "private, max-age=3600"
+    assert response.headers["cache-control"] == "private, no-cache"
     assert image(api.get(url, params={"variant": "original", "v": "7"})).mode == "RGB"
     assert max(image(api.get(f"/api/pages/{ids[0]}/image?variant=thumb")).size) == 320
     patch(api, ids[3], preprocess={"rotate": 90})
@@ -382,11 +383,17 @@ def test_which_examples_are_chosen(api, ids, scans):
     patch(api, ids[3], is_example=True)
 
     api.put("/api/settings", json={"max_examples": 3})
-    assert chosen() == ([ids[2], ids[3], ids[4]], 4)
-    patch(api, ids[0], style="a")              # same style first, then sorted by id
+    # The same document first, then the latest changes, and sorted by id.
+    assert chosen() == ([ids[2], ids[4], ids[5]], 4)
+    time.sleep(0.002)  # times are stored in milliseconds
+    version = page(api, ids[3])["current_version_id"]
+    api.put(f"/api/versions/{version}", json={"text": "corrected later"})
     assert chosen() == ([ids[2], ids[3], ids[5]], 4)
-    api.put("/api/settings", json={"examples_prefer_same_style": False})
+    patch(api, ids[0], style="b")              # the same style before the same document
     assert chosen() == ([ids[2], ids[3], ids[4]], 4)
+    api.put("/api/settings", json={"examples_prefer_same_style": False})
+    assert chosen() == ([ids[2], ids[3], ids[5]], 4)
+    patch(api, ids[0], style="")
     api.put("/api/settings", json={"max_examples": 0})
     assert chosen() == ([], 4)
     api.put("/api/settings", json={"max_examples": 8})
