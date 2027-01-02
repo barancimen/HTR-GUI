@@ -21,10 +21,11 @@ log = logging.getLogger(__name__)
 _SUMMARY_SQL = """
 SELECT p.*, d.name AS document_name, v.text AS text,
        (SELECT COUNT(*) FROM versions WHERE page_id = p.id) AS version_count,
-       (SELECT status FROM jobs WHERE page_id = p.id ORDER BY id DESC LIMIT 1) AS job_status
+       j.status AS job_status, j.batch AS job_batch
 FROM pages p
 JOIN documents d ON d.id = p.document_id
 LEFT JOIN versions v ON v.id = p.current_version_id
+LEFT JOIN jobs j ON j.id = (SELECT MAX(id) FROM jobs WHERE page_id = p.id)
 """
 
 
@@ -100,6 +101,7 @@ def _summary(row: sqlite3.Row, uncertain_count: int) -> dict:
         "missing": bool(row["missing"]), "current_version_id": row["current_version_id"],
         "version_count": row["version_count"], "uncertain_count": uncertain_count,
         "job_status": row["job_status"] if row["job_status"] in ("queued", "running", "error") else None,
+        "job_batch": row["job_status"] in ("queued", "running") and bool(row["job_batch"]),
     }
 
 
@@ -199,8 +201,6 @@ def page_detail(page_id: int) -> dict:
     page = services.get_page(page_id)
     document_row = services.get_document(page["document_id"])
     settings = db.get_settings()
-    job = db.one_row("SELECT id, status, error, version_id FROM jobs WHERE page_id = ? "
-                     "ORDER BY id DESC LIMIT 1", (page_id,))
     return {
         **page_summaries([page_id], settings)[0],
         "document": {key: document_row[key] for key in ("id", "name", "path", "kind", "page_count")},
@@ -213,8 +213,20 @@ def page_detail(page_id: int) -> dict:
             "document": db.loads(document_row["preprocess"]),
             "global": settings["preprocess"],
         },
-        "job": dict(job) if job else None,
+        "job": _latest_job(page_id),
     }
+
+
+def _latest_job(page_id: int) -> dict | None:
+    """batch_sent: the batch of the page has been made, so the page cannot be
+    sent at once any more. note: why the page has to wait."""
+    job = db.one_row("SELECT id, status, error, version_id, batch FROM jobs WHERE page_id = ? "
+                     "ORDER BY id DESC LIMIT 1", (page_id,))
+    if job is None:
+        return None
+    batch_job = bool(job["batch"]) and job["status"] in ("queued", "running")
+    return {**dict(job), "batch": batch_job, "batch_sent": batch_job and job["status"] == "running",
+            "note": jobs.pause_note() if job["status"] == "queued" and not batch_job else None}
 
 
 # --- Versions ---------------------------------------------------------------

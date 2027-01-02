@@ -11,7 +11,7 @@ from tests.conftest import make_pdf, make_png
 
 SUMMARY = {"id", "document_id", "document_name", "page_number", "source_file", "status", "style",
            "is_example", "missing", "current_version_id", "version_count", "uncertain_count",
-           "job_status"}
+           "job_status", "job_batch"}
 DOCUMENT = {"id", "path", "kind", "name", "page_count", "missing", "preprocess", "counts",
             "continue_page_number"}
 VERSION_META = {"id", "page_id", "number", "source", "model", "created_at", "updated_at", "edited",

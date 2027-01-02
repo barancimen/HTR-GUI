@@ -2,7 +2,7 @@
 
 import pytest
 
-from htr import db, gemini, jobs
+from htr import db, jobs
 
 
 @pytest.fixture
@@ -62,3 +62,31 @@ def test_only_the_latest_failure_of_a_page_counts(api, ids):
     assert summary["counts"]["error"] == 2
     assert [job["page_id"] for job in summary["errors"]] == [ids[1], ids[0]]
     assert (summary["counts"]["done"], summary["counts"]["queued"]) == (1, 1)
+
+
+def test_pages_say_how_they_are_being_worked_on(api, ids):
+    add_job(ids[0], "running")
+    add_job(ids[1], "queued")
+    add_job(ids[2], "queued", batch=1)
+    add_job(ids[3], "running", batch=1, sent=True)
+    add_job(ids[4], "done", batch=1, sent=True)
+    add_job(ids[5], "error", batch=1, sent=True)
+    expected = [("running", False), ("queued", False), ("queued", True), ("running", True),
+                (None, False), ("error", False)]
+    pages = api.get("/api/pages").json()["pages"]
+    assert [(page["job_status"], page["job_batch"]) for page in pages] == expected
+    grid = [page for document in api.get("/api/documents").json()
+            for page in api.get(f"/api/documents/{document['id']}").json()["pages"]]
+    assert grid == pages
+
+    found = [api.get(f"/api/pages/{id_}").json()["job"] for id_ in ids]
+    assert set(found[0]) == {"id", "status", "error", "version_id", "batch", "batch_sent", "note"}
+    assert [job["status"] for job in found] == ["running", "queued", "queued", "running", "done", "error"]
+    assert [(job["batch"], job["batch_sent"]) for job in found] == [
+        (False, False), (False, False), (True, False), (True, True), (False, False), (False, False)]
+    note = jobs.pause_note()
+    assert note and [job["note"] for job in found] == [None, note, None, None, None, None]
+    # Asked for at once, a page leaves the wait for a batch.
+    jobs.enqueue([ids[2]], priority=1)
+    job = api.get(f"/api/pages/{ids[2]}").json()["job"]
+    assert (job["status"], job["batch"], job["note"]) == ("queued", False, note)
