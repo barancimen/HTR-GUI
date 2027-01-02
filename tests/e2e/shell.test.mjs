@@ -103,3 +103,32 @@ test('the wheel scrolls and leaves a focused number alone', async () => {
   await page.waitForFunction(() => window.scrollY > 0);
   assert.equal(await field.inputValue(), before);
 });
+
+test('the look follows the system until another one is chosen, in every tab', async () => {
+  const other = await page.context().newPage();
+  await other.goto(app.baseUrl + '/#/search');
+  const offers = (tab, look) => tab.waitForFunction((wanted) =>
+    document.getElementById('theme-button').title === `Switch to ${wanted} mode`, look);
+  const colour = (tab) => tab.evaluate(() => getComputedStyle(document.body).color);
+  for (const tab of [page, other]) await tab.emulateMedia({ colorScheme: 'light' });
+  await offers(other, 'dark');
+  const light = await colour(page);
+
+  await page.click('#theme-button');
+  await offers(page, 'light');
+  await offers(other, 'light');
+  assert.notEqual(await colour(page), light);
+  assert.equal(await colour(other), await colour(page));
+
+  // Back to the look of the system, which is followed again.
+  await page.click('#theme-button');
+  await offers(other, 'dark');
+  assert.equal(await colour(other), light);
+  for (const tab of [page, other]) {
+    await tab.emulateMedia({ colorScheme: 'dark' });
+    await offers(tab, 'light');
+    assert.notEqual(await colour(tab), light);
+  }
+  await page.emulateMedia({ colorScheme: null });
+  await other.close();
+});
