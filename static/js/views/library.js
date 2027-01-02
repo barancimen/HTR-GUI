@@ -4,13 +4,62 @@
 import { get, post } from '../api.js';
 import { createBatchChoice } from '../batch-choice.js';
 import { attempt, clear, h, toast } from '../dom.js';
-import { continueAddress, continueText, lastDocument, placeIn } from '../place.js';
+import { continueAddress, continueText, lastDocument, pageAddress, placeIn } from '../place.js';
 import { documentLabel } from './document-select.js';
 
 const POLL_MS = 3000;
 const ACCEPT = '.pdf,.jpg,.jpeg,.png,.webp,.bmp,.tif,.tiff';
 
 const count = (n, one, many = one + 's') => `${n} ${n === 1 ? one : many}`;
+
+// The Documents page that is open now. A scan or an upload can take so long
+// that the user has left the page it was started from.
+let openView = null;
+
+async function deliver(result) {
+  const view = openView;
+  if (!view) {
+    // An error message stays until it is closed.
+    toast(scanSentences(result).join(' '), result.errors.length || result.changed.length ? 'error' : 'info');
+    return;
+  }
+  try {
+    await view.refresh();
+  } finally {
+    view.showScanResult(result);
+  }
+}
+
+const CHANGED_NOTE = 'The scans of these pages are different now, so check whether their texts still fit:';
+
+function scanSentences(result) {
+  const found = [count(result.added_documents, 'new document'), count(result.added_pages, 'new page')];
+  return [
+    `The scan of the folder found ${found.join(' and ')}.`,
+    result.moved_pages && `${count(result.moved_pages, 'page')} moved and kept ${result.moved_pages === 1 ? 'its' : 'their'} text.`,
+    result.renamed_documents && `${count(result.renamed_documents, 'document was', 'documents were')} renamed or moved.`,
+    result.missing_documents
+      ? `The files of ${count(result.missing_documents, 'document')} are missing from the folder.`
+      : 'No documents are missing.',
+    result.errors.length && `${count(result.errors.length, 'file')} could not be read: ${result.errors.map((item) => item.path).join(', ')}.`,
+    result.changed.length && `${CHANGED_NOTE} ${result.changed.map((item) =>
+      `${item.document}, ${pagesText(item.pages)}`).join('. ')}.`,
+  ].filter(Boolean);
+}
+
+// [3, 4, 5, 9] becomes [[3, 5], [9, 9]].
+function pageRanges(numbers) {
+  const ranges = [];
+  for (const number of numbers) {
+    const last = ranges.at(-1);
+    if (last && last[1] === number - 1) last[1] = number;
+    else ranges.push([number, number]);
+  }
+  return ranges;
+}
+
+const rangeText = ([from, to]) => (from === to ? `${from}` : `${from} to ${to}`);
+const pagesText = (numbers) => (numbers.length === 1 ? 'page ' : 'pages ') + pageRanges(numbers).map(rangeText).join(', ');
 
 export async function mount(container) {
   let closed = false;
@@ -252,8 +301,7 @@ export async function mount(container) {
   // --- Actions ---
 
   async function scan() {
-    showScanResult(await post('/library/scan'));
-    await refresh();
+    await deliver(await post('/library/scan'));
   }
 
   async function upload() {
@@ -264,25 +312,34 @@ export async function mount(container) {
     const form = new FormData();
     for (const file of fileInput.files) form.append('files', file);
     form.append('folder', folderInput.value.trim());
-    showScanResult(await post('/upload', form));
+    const result = await post('/upload', form);
     fileInput.value = '';
-    await refresh();
+    await deliver(result);
   }
 
   function showScanResult(result) {
-    clear(scanResult);
-    const found = [count(result.added_documents, 'new document'), count(result.added_pages, 'new page')];
-    scanResult.append(h('p', { class: 'scan-summary' },
-      `The scan found ${found.join(' and ')}. `,
-      result.missing_documents
-        ? `The files of ${count(result.missing_documents, 'document')} are missing from the folder.`
-        : 'No documents are missing.'));
-    if (result.errors && result.errors.length) {
+    folder.open = true;
+    clear(scanResult).append(h('p', { class: 'scan-summary' },
+      scanSentences({ ...result, errors: [], changed: [] }).join(' ')));
+    if (result.changed.length) {
+      scanResult.append(
+        h('p', { class: 'scan-changed-note' }, CHANGED_NOTE),
+        h('ul', { class: 'scan-changed' }, result.changed.map(changedPages)));
+    }
+    if (result.errors.length) {
       scanResult.append(
         h('p', null, 'These files could not be read:'),
         h('ul', { class: 'scan-errors' },
           result.errors.map((item) => h('li', null, h('code', null, item.path), ': ' + item.error))));
     }
+  }
+
+  // The pages are links, unless two documents have this name.
+  function changedPages({ document: name, pages }) {
+    const named = documents.filter((doc) => doc.name === name);
+    if (named.length !== 1) return h('li', null, `${name}, ${pagesText(pages)}`);
+    return h('li', null, `${name}, ${pages.length === 1 ? 'page ' : 'pages '}`, pageRanges(pages).map((range, index) => [
+      index > 0 && ', ', h('a', { href: pageAddress(named[0].id, range[0]) }, rangeText(range))]));
   }
 
   async function transcribeAll() {
@@ -316,8 +373,11 @@ export async function mount(container) {
   }
 
   await refresh();
+  const self = { refresh, showScanResult };
+  openView = self;
   return () => {
     closed = true;
+    if (openView === self) openView = null;
     clearTimeout(timer);
   };
 }

@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import { copyFile, mkdir, rename, writeFile } from 'node:fs/promises';
 import path from 'node:path';
 import { after, before, test } from 'node:test';
-import { openBrowser, openPage, startApp } from './helpers.mjs';
+import { openBrowser, openPage, root, startApp } from './helpers.mjs';
 
 let app;
 let browser;
@@ -40,7 +40,7 @@ async function waitForText(selector, pattern) {
 test('a scan shows the documents, what was added and unreadable files', async () => {
   await writeFile(path.join(app.library, 'broken.pdf'), 'this is not a PDF');
   await page.locator('.scan-button').click();
-  await waitForText('.scan-summary', '3 new documents and 12 new pages');
+  await waitForText('.scan-summary', '3 new documents and 12 new pages. No documents are missing.');
   await waitForText('.scan-errors', 'broken.pdf');
   assert.equal(await page.locator('.document-row').count(), 3);
   assert.deepEqual(await totals(), [12, 12, 0, 0]);
@@ -149,5 +149,57 @@ test('the list is still followed after a reload failed', async () => {
   await page.unroute('**/api/documents');
   await page.waitForResponse('**/api/documents');
   await page.unroute('**/api/jobs');
+  await page.locator('.message-close').click();
   page.problems.length = 0; // the browser notes every failed request
+});
+
+test('a scan says what moved, and which texts belong to another scan now', async () => {
+  const loose = (await app.api('GET', '/documents')).find((doc) => doc.name === 'loose-pages');
+  const { pages } = await app.api('GET', '/documents/' + loose.id);
+  for (const { id } of pages.slice(0, 2)) await app.api('POST', `/pages/${id}/versions`, { text: 'Written by hand' });
+  // The second page gets another scan, and the PDF another name.
+  await copyFile(path.join(root, 'tests/e2e/hexenkueche-1971.jpg'), path.join(app.library, pages[1].source_file));
+  await rename(path.join(app.library, 'notebook-2019.pdf'), path.join(app.library, 'notebook.pdf'));
+  const folder = page.locator('.library-folder');
+  if (await folder.getAttribute('open') === null) await folder.locator('summary').click();
+  await page.locator('.scan-button').click();
+  await waitForText('.scan-summary', '1 document was renamed or moved.');
+  assert.equal(await text('.scan-changed li'), 'loose-pages, page 2');
+  assert.equal(await page.locator('.scan-changed a').getAttribute('href'), `#/doc/${loose.id}/page/2`);
+  assert.deepEqual(page.problems, []);
+});
+
+test('the result of a scan is shown as a message on another page, and on the Documents page when it is open again', async () => {
+  const result = {
+    added_documents: 1, added_pages: 7, moved_pages: 1, renamed_documents: 0, missing_documents: 0, errors: [],
+    changed: [{ document: 'loose-pages', pages: [1, 2, 3, 5] }],
+  };
+  let answer;
+  await page.route('**/api/library/scan', async (route) => {
+    await new Promise((resolve) => { answer = resolve; });
+    await route.fulfill({ json: result });
+  });
+  const startScan = async () => {
+    const asked = page.waitForRequest('**/api/library/scan');
+    await page.evaluate(() => { document.querySelector('.library-folder').open = true; });
+    await page.locator('.scan-button').click();
+    await asked;
+    await page.locator('#app-nav a[data-route=search]').click();
+    await page.locator('#search-pattern').waitFor();
+  };
+  await startScan();
+  answer();
+  await waitForText('.message-error', 'found 1 new document and 7 new pages. 1 page moved and kept its text.');
+  await waitForText('.message-error', 'loose-pages, pages 1 to 3, 5.');
+  await page.locator('.message-close').click();
+
+  await page.locator('#app-nav a[data-route=documents]').click();
+  await startScan();
+  await page.locator('#app-nav a[data-route=documents]').click();
+  await page.locator('.document-row').first().waitFor();
+  answer();
+  await waitForText('.scan-changed', 'loose-pages, pages 1 to 3, 5');
+  assert.equal(await page.locator('.message-error').count(), 0);
+  await page.unroute('**/api/library/scan');
+  assert.deepEqual(page.problems, []);
 });
