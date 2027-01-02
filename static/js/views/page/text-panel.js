@@ -24,6 +24,7 @@ const SHORTCUTS = [
   ['Ctrl+F', 'Search in the text'],
   ['Alt+Down', 'Go to the next uncertain mark'],
   ['Alt+Up', 'Go to the previous uncertain mark'],
+  ['Escape, then Tab', 'Leave the text and go to the next control'],
   ['Alt+Enter', 'Accept the uncertain mark at the cursor and go to the next one'],
 ];
 
@@ -107,8 +108,8 @@ export function createTextPanel(ctx) {
     h('label', { class: 'corrected' }, corrected, ' Corrected'), correctedHint,
     h('label', {
       class: 'is-example',
-      title: 'Corrected pages used as examples are sent along with other pages, so that the model '
-        + 'learns your handwriting.',
+      title: 'Examples are sent along with other pages, so that the model learns your handwriting. '
+        + 'Only examples that are marked as corrected are sent to the model.',
     }, isExample, ' Example'),
     h('label', { class: 'style' }, 'Style ', style), styleList,
     h('span', { class: 'edit-toolbar' }, uncertainCount, previousMark, nextMark, acceptMark));
@@ -173,7 +174,7 @@ export function createTextPanel(ctx) {
     ctx.setDisabled(corrected, !isCurrent);
     correctedHint.hidden = isCurrent;
     if (!ctx.isBusy(isExample)) isExample.checked = ctx.detail.is_example;
-    ctx.setDisabled(isExample, status !== 'corrected');
+    ctx.setDisabled(isExample, !version);
     renderMarks();
   }
 

@@ -336,13 +336,37 @@ test('shows differences in place of the editor', async () => {
   assert.match(await page.locator('.diff del').first().textContent(), /^red$/);
 });
 
+test('measures other versions against the corrected one', async () => {
+  const id = takePage();
+  const corrected = (await detailOf(id)).current_version_id;
+  await app.api('PATCH', `/pages/${id}`, { status: 'corrected' });
+  const other = (await app.api('POST', `/pages/${id}/versions`, { text: 'Another text.' })).id;
+  await open(id, `?version=${other}`);
+  await click('.differences summary');
+  const values = await page.locator('.differences select').evaluateAll((list) => list.map((node) => node.value));
+  assert.deepEqual(values, [String(other), String(corrected)]);
+});
+
+test('keeps an opened section about the version open while the text is saved', async () => {
+  const id = takePage();
+  await open(id);
+  await click('.version-info summary');
+  await click('.version-prompt summary');
+  await page.evaluate(() => { document.querySelector('.version-prompt').marked = true; });
+  await page.click('.cm-content');
+  await page.keyboard.type('More. ');
+  await saved();
+  assert.ok(await page.locator('.version-prompt').evaluate((node) => node.open && node.marked));
+});
+
 test('sets corrected, example and style', async () => {
   const id = takePage();
   await open(id);
-  assert.ok(await page.isDisabled('.is-example input'));
   await page.keyboard.type('Checked. ');
+  await page.check('.is-example input');
+  await until(async () => (await detailOf(id)).is_example, 'not an example');
+  assert.equal((await detailOf(id)).status, 'transcribed');
   await page.check('.corrected input');
-  await page.locator('.is-example input:enabled').check();
   await page.fill('.style input', 'pencil');
   await page.keyboard.press('Alt+PageUp'); // before the field reports a change
   await page.waitForFunction((old) => !location.hash.endsWith(`/${old}`), id);
@@ -360,8 +384,9 @@ test('sets corrected, example and style', async () => {
 
   await open(id);
   await page.uncheck('.corrected input');
-  await page.locator('.is-example input:disabled').waitFor();
-  assert.equal((await detailOf(id)).status, 'transcribed');
+  await until(async () => (await detailOf(id)).status === 'transcribed', 'still corrected');
+  await page.locator('.is-example input:enabled').uncheck();
+  await until(async () => !(await detailOf(id)).is_example, 'still an example');
 });
 
 test('steps through uncertain marks and accepts them', async () => {
