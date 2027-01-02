@@ -2,10 +2,10 @@
 // the editor.
 
 import { del, get, patch, post } from '../../api.js';
-import { attempt, clear, h, toast } from '../../dom.js';
+import { attempt, clear, h, shortDate, toast } from '../../dom.js';
 import { createEditor } from '/static/vendor/editor.js';
 import { createExamplesInfo, createVersionInfo } from './about.js';
-import { createSaver, forgetDraft, takeDraft } from './autosave.js';
+import { createSaver, forgetDrafts, forgetOlderDraft, takeDraft } from './autosave.js';
 import { createDiff } from './diff.js';
 import { versionLabel } from './labels.js';
 import { createWatcher } from './transcribe.js';
@@ -33,6 +33,7 @@ export function createTextPanel(ctx) {
   let saver = null;
   let wanted = null; // the version picked last in the select
   let lastTyped = 0;
+  let olderDraft = null; // text from an earlier visit that the user has to decide about
   let savedStyle = ctx.detail.style;
 
   // --- Elements -----------------------------------------------------------
@@ -57,6 +58,32 @@ export function createTextPanel(ctx) {
     if (confirm(question)) ctx.action(remove, () => deleteVersion(version.id));
   });
   const jobState = h('p', { class: 'job-state', role: 'status', hidden: true });
+
+  // Two texts exist for one version, and only the user knows which is wanted.
+  const keepMine = actionButton('keep-mine', 'Keep my text as a new version', async () => {
+    await saver.keepAsNew();
+    editor.focus();
+  });
+  const takeOther = actionButton('take-other', 'Take the other text', async () => {
+    showStored(await saver.takeStored());
+    editor.focus();
+  });
+  const conflictNotice = h('div', { class: 'text-notice save-conflict', role: 'alert', hidden: true },
+    h('span', null, 'This version was changed somewhere else, for example in another tab. Your last '
+      + 'changes are not saved.'), ' ', keepMine, ' ', takeOther);
+  const keepDraft = actionButton('keep-draft', 'Keep that text as a new version', async () => {
+    const { id } = version;
+    await addVersion({ text: olderDraft.text });
+    forgetOlderDraft(id);
+  });
+  const dropDraft = actionButton('drop-draft', 'Delete that text', () => {
+    forgetOlderDraft(version.id);
+    setOlderDraft(null);
+    editor.focus();
+  });
+  const draftText = h('span');
+  const draftNotice = h('div', { class: 'text-notice older-draft', role: 'status', hidden: true },
+    draftText, ' ', keepDraft, ' ', dropDraft);
 
   // A checkbox that changes the page. It keeps what the user chose while the
   // request runs, and shows what is stored after that.
@@ -125,7 +152,7 @@ export function createTextPanel(ctx) {
         h('dt', null, h('kbd', null, keys)), h('dd', null, text)]))));
 
   const element = h('section', { class: 'text-panel', 'aria-label': 'Transcription' },
-    emptyPage, versionTools, pageTools, jobState, editorHost, diffHost, extras);
+    emptyPage, versionTools, pageTools, jobState, conflictNotice, draftNotice, editorHost, diffHost, extras);
 
   function setMore(open) {
     moreOpen = open;
@@ -190,10 +217,25 @@ export function createTextPanel(ctx) {
       saved: 'Saved.',
       saving: 'Saving.',
       pending: 'Not saved yet.',
-      failed: `Could not save: ${error?.message} Your text is kept here. It is sent again when `
-        + 'you type or press Ctrl+S.',
+      failed: `Could not save: ${error?.message} Your text is kept here, and the app keeps trying `
+        + 'to save it.',
+      conflict: 'Not saved.',
     }[state];
-    saveState.classList.toggle('error', state === 'failed');
+    saveState.classList.toggle('error', state === 'failed' || state === 'conflict');
+    renderNotices();
+  }
+
+  function renderNotices() {
+    conflictNotice.hidden = !saver?.conflict;
+    draftNotice.hidden = !olderDraft || !conflictNotice.hidden;
+  }
+
+  function setOlderDraft(draft) {
+    olderDraft = draft;
+    const typed = draft?.time ? `was typed on ${shortDate(draft.time)}` : 'was typed earlier';
+    draftText.textContent = `This browser still has a text for this version that ${typed}. `
+      + 'The version has been changed since then, and its stored text is shown here.';
+    renderNotices();
   }
 
   function renderJob(text, failed = false) {
@@ -237,6 +279,7 @@ export function createTextPanel(ctx) {
 
     version = next;
     saver = null;
+    setOlderDraft(null);
     if (next) startSaver(next);
     editor.setReadOnly(false);
     editor.setValue(next?.text ?? '');
@@ -248,14 +291,14 @@ export function createTextPanel(ctx) {
 
   function startSaver(opened) {
     const own = createSaver({
-      versionId: opened.id,
-      stored: opened.text,
+      version: opened,
       onState(state, error) { if (saver === own) renderSaveState(state, error); },
       onSaved(stored, sent) {
         if (saver === own) {
           if (sent !== null && stored.text !== sent && editor.getValue() === sent) {
             editor.setValue(stored.text, { keepSelection: true });
           }
+          if (version.is_current && !stored.is_current) tellNotCurrent(stored);
           version = stored;
           info.setVersion(version);
         }
@@ -265,6 +308,18 @@ export function createTextPanel(ctx) {
           versions: ctx.detail.versions.map((item) => (item.id === meta.id ? { ...item, ...meta } : item)),
         });
       },
+      async onMoved(created, deleted) {
+        version = created;
+        toast(deleted
+          ? `This version was deleted somewhere else. Your text is kept as version ${created.number} of page ${ctx.detail.page_number}.`
+          : `Your text is now version ${created.number} of this page.`);
+        if (ctx.left) return;
+        await reload().catch(() => { /* the text is stored, the list can wait */ });
+        setOlderDraft(null);
+        diff.setVersion(created.id);
+        info.setVersion(version);
+        ctx.setAddress(version);
+      },
     });
     saver = own;
     renderSaveState('saved');
@@ -273,15 +328,28 @@ export function createTextPanel(ctx) {
   function restoreDraft(opened) {
     const draft = takeDraft(opened);
     if (!draft) return;
-    if (draft.conflict && !confirm('This browser holds text for this version that could not be '
-      + 'saved, but the version was changed since then. Use the text that could not be saved? '
-      + 'If you choose Cancel, it is thrown away.')) {
-      forgetDraft(opened.id);
+    if (!draft.certain) {
+      setOlderDraft(draft);
       return;
     }
     editor.setValue(draft.text, { keepSelection: true });
-    saver.change(draft.text);
-    toast('Text that could not be saved earlier is back in the editor.');
+    saver.restore(draft.text);
+    toast('Text that was not saved earlier is back in the editor.');
+  }
+
+  // A transcription that was started somewhere else can take the place of a
+  // version whose text was still unchanged.
+  function tellNotCurrent({ number }) {
+    renderJob(`Another version of this page is the current one now. Your text is saved in version ${number}.`);
+    if (!ctx.left) reload().catch(() => { /* the next answer brings the list */ });
+  }
+
+  // Shows the text that was stored from somewhere else.
+  function showStored(stored) {
+    version = stored;
+    editor.setValue(stored.text);
+    info.setVersion(version);
+    renderMarks();
   }
 
   function chooseVersion() {
@@ -342,7 +410,7 @@ export function createTextPanel(ctx) {
       editor.setReadOnly(false);
       throw error;
     }
-    forgetDraft(id);
+    forgetDrafts(id);
     version = null;
     saver = null;
     ctx.setDetail(detail);
@@ -461,6 +529,7 @@ export function createTextPanel(ctx) {
     },
 
     saveOnExit: () => saver?.saveOnExit(),
+    hasUnsavedText: () => Boolean(saver?.failing),
 
     // Saves the text and marks the page as corrected. Says why and returns
     // false when the page cannot be marked.
@@ -483,12 +552,16 @@ export function createTextPanel(ctx) {
         // The text comes last, because the user can type until this is done.
         const styleError = await styleSaved;
         await flush().catch((error) => {
-          throw new Error(`The last changes to page ${ctx.detail.page_number} could not be saved. `
-            + 'The text is kept in this browser and comes back when you open that version again. '
-            + error.message);
+          const page = `page ${ctx.detail.page_number}`;
+          throw new Error(saver.conflict
+            ? `The last changes to ${page} were not saved, because the version was changed somewhere `
+              + 'else. Your text is kept in this browser. Open that version again to decide about it.'
+            : `The last changes to ${page} could not be saved. The text is kept in this browser and `
+              + `comes back when you open that version again. ${error.message}`);
         });
         if (styleError) throw styleError;
       } finally {
+        saver?.stop();
         editor.destroy();
       }
     },

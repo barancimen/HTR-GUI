@@ -69,9 +69,12 @@ export async function mount(container, { params, query }) {
     }
   }
   const onPagehide = () => text.saveOnExit();
+  // The browser asks before it closes the tab.
+  const onBeforeunload = (event) => { if (text.hasUnsavedText()) event.preventDefault(); };
   document.addEventListener('keydown', onKeydownFirst, true);
   document.addEventListener('keydown', onKeydown);
   window.addEventListener('pagehide', onPagehide);
+  window.addEventListener('beforeunload', onBeforeunload);
 
   async function leave() {
     ctx.left = true;
@@ -82,6 +85,7 @@ export async function mount(container, { params, query }) {
       await text.leave();
     } finally {
       window.removeEventListener('pagehide', onPagehide);
+      window.removeEventListener('beforeunload', onBeforeunload);
     }
   }
 

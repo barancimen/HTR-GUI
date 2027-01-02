@@ -1,6 +1,8 @@
 // The text side of the page view: editing, saving, versions and marks.
 
 import assert from 'node:assert/strict';
+import { cp, readdir } from 'node:fs/promises';
+import path from 'node:path';
 import { after, afterEach, before, beforeEach, test } from 'node:test';
 import { openBrowser, openPage, startApp } from './helpers.mjs';
 
@@ -11,6 +13,10 @@ let pageIds;
 
 before(async () => {
   app = await startApp();
+  // A second copy of the scans, so that no test gets a page that another one changed.
+  for (const name of await readdir(app.library)) {
+    await cp(path.join(app.library, name), path.join(app.library, 'again', name), { recursive: true });
+  }
   const documents = await app.seed();
   const details = await Promise.all(documents.map(({ id }) => app.api('GET', `/documents/${id}`)));
   pageIds = details.flatMap((document) => document.pages.map(({ id }) => id));
@@ -27,11 +33,10 @@ afterEach(async () => {
   assert.deepEqual(problems, []);
 });
 
-// Gives each test another page. The last tests reuse the first pages.
+// Gives each test another page.
 function takePage() {
-  const id = pageIds.shift();
-  pageIds.push(id);
-  return id;
+  assert.ok(pageIds.length > 1, 'there are more tests than pages');
+  return pageIds.shift();
 }
 const detailOf = (id) => app.api('GET', `/pages/${id}`);
 const textOf = async (versionId) => (await app.api('GET', `/versions/${versionId}`)).text;
@@ -166,6 +171,137 @@ test('keeps text that could not be saved', async () => {
   assert.match(await currentText(id), /^Offline\. More\. # /);
   assert.ok(page.problems.every((problem) => problem.includes('ERR_FAILED')));
   page.problems.length = 0;
+});
+
+test('tries again by itself, and asks before the tab is closed while a save has failed', async () => {
+  const id = takePage();
+  await open(id);
+  await page.route('**/api/versions/*', (route) => (
+    route.request().method() === 'PUT' ? route.abort() : route.continue()));
+  await page.keyboard.type('Offline. ');
+  await page.locator('.save-state', { hasText: 'Could not save: ' }).waitFor();
+  const asked = page.waitForEvent('dialog');
+  await page.close({ runBeforeUnload: true });
+  const dialog = await asked;
+  assert.equal(dialog.type(), 'beforeunload');
+  await dialog.dismiss();
+  await page.unroute('**/api/versions/*');
+  await saved();
+  assert.match(await currentText(id), /^Offline\. # /);
+  page.problems.length = 0;
+});
+
+test('does not take its own text for that of somebody else when an answer is lost', async () => {
+  const id = takePage();
+  await open(id);
+  let lost = 0;
+  await page.route('**/api/versions/*', async (route) => {
+    if (route.request().method() !== 'PUT' || lost) return route.continue();
+    lost += 1;
+    await route.fetch();
+    return route.abort();
+  });
+  await page.keyboard.type('One. ');
+  await page.locator('.save-state', { hasText: 'Could not save: ' }).waitFor();
+  assert.match(await currentText(id), /^One\. # /);
+  await page.keyboard.type('Two. ');
+  await saved();
+  assert.match(await currentText(id), /^One\. Two\. # /);
+  page.problems.length = 0;
+});
+
+test('keeps both texts when the version was changed somewhere else', async () => {
+  const id = takePage();
+  const first = (await detailOf(id)).current_version_id;
+  await open(id);
+  let sent = 0;
+  page.on('request', (request) => { if (request.method() === 'PUT') sent += 1; });
+  await app.api('PUT', `/versions/${first}`, { text: 'From another tab.' });
+  await page.keyboard.type('Mine. ');
+  await page.locator('.save-conflict').waitFor();
+  await page.keyboard.type('More. ');
+  await page.waitForTimeout(3500);
+  assert.equal(sent, 1);
+  assert.equal(await textOf(first), 'From another tab.');
+  await page.click('.keep-mine');
+  await page.locator('.version-select option:checked', { hasText: 'Version 2, manual' }).waitFor({ state: 'attached' });
+  await saved();
+  assert.ok(!await page.isVisible('.save-conflict'));
+  assert.match(await currentText(id), /^Mine\. More\. # /);
+  assert.equal(await textOf(first), 'From another tab.');
+
+  const second = (await detailOf(id)).current_version_id;
+  await app.api('PUT', `/versions/${second}`, { text: 'Changed again.' });
+  await page.keyboard.type('Given up. ');
+  await page.click('.take-other');
+  await page.locator('.cm-line', { hasText: /^Changed again\.$/ }).waitFor();
+  await page.keyboard.type('Then: ');
+  await saved();
+  assert.equal(await currentText(id), 'Then: Changed again.');
+
+  // Leaving without a decision keeps the text for the next visit.
+  await app.api('PUT', `/versions/${second}`, { text: 'A third time.' });
+  await page.keyboard.type('Undecided. ');
+  await page.locator('.save-conflict').waitFor();
+  await page.click('#nav-jobs');
+  await page.locator('.message-error', { hasText: 'kept in this browser' }).waitFor();
+  await open(id);
+  await page.locator('.older-draft').waitFor();
+  assert.equal(await editorText(), 'A third time.');
+  await page.click('.keep-draft');
+  await page.locator('.version-select option:checked', { hasText: 'Version 3, manual' }).waitFor({ state: 'attached' });
+  assert.match(await currentText(id), /Undecided\. /);
+  page.problems.length = 0;
+});
+
+test('keeps the text as a new version when the open one is deleted somewhere else', async () => {
+  const id = takePage();
+  await open(id);
+  await app.api('DELETE', `/versions/${(await detailOf(id)).current_version_id}`);
+  await page.keyboard.type('Still here. ');
+  await page.locator('.message', { hasText: 'kept as version 2' }).waitFor();
+  await saved();
+  assert.match(await currentText(id), /^Still here\. # /);
+  assert.match(await shown(), /^Version 2, manual, .*, current$/);
+  assert.equal(await page.locator('.version-select option').count(), 1);
+  await page.keyboard.type('And on. ');
+  await saved();
+  assert.match(await currentText(id), /^Still here\. And on\. # /);
+  page.problems.length = 0;
+});
+
+test('leaves a newer text alone when a draft from closing the tab is left', async () => {
+  const id = takePage();
+  const version = (await detailOf(id)).current_version_id;
+  await open(id);
+  await page.keyboard.type('Closing. ');
+  await page.goto('about:blank');
+  await until(async () => (await textOf(version)).startsWith('Closing. '), 'not stored');
+  await app.api('PUT', `/versions/${version}`, { text: 'Newer.' });
+  await open(id);
+  await page.locator('.older-draft', { hasText: /was typed on \d+ \w+ \d{4}/ }).waitFor();
+  await page.keyboard.type('Go on. ');
+  await saved();
+  assert.equal(await textOf(version), 'Go on. Newer.');
+  await page.reload();
+  await page.click('.drop-draft');
+  await page.locator('.older-draft').waitFor({ state: 'hidden' });
+  await page.reload();
+  await page.waitForSelector('.cm-focused');
+  assert.ok(!await page.isVisible('.older-draft'));
+  assert.equal(await editorText(), 'Go on. Newer.');
+});
+
+test('says when another version became the current one', async () => {
+  const id = takePage();
+  await open(id);
+  await app.api('POST', '/transcribe', { page_ids: [id] });
+  await app.waitForQueue();
+  await page.keyboard.type('Late. ');
+  await page.locator('.job-state', { hasText: 'Your text is saved in version 1.' }).waitFor();
+  await page.click('.make-current');
+  await page.locator('.version-select option:checked', { hasText: 'current' }).waitFor({ state: 'attached' });
+  assert.match(await currentText(id), /^Late\. # /);
 });
 
 test('switching versions never mixes their texts', async () => {
