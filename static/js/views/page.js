@@ -7,10 +7,17 @@ import { createDocumentSelect } from './document-select.js';
 import { createImagePanel } from './page/image-panel.js';
 import { createTextPanel } from './page/text-panel.js';
 
+// A second press of Ctrl+Enter that comes this soon was meant for the page
+// before, and would mark this one as corrected before anyone has read it.
+const READING_TIME = 700;
+
 export async function mount(container, { params, query }) {
   const [detail, settings, documents] = await Promise.all([
     get(`/pages/${params.id}`), get('/settings'), get('/documents')]);
   rememberPlace(detail.document.id, detail.page_number);
+  if (container.isConnected) {
+    document.title = `Page ${detail.page_number} of ${detail.document.name} - Handwriting transcription`;
+  }
   const ctx = createContext(params.id, detail, settings);
   const images = createImagePanel(ctx);
   const text = createTextPanel(ctx);
@@ -20,12 +27,16 @@ export async function mount(container, { params, query }) {
     head.element,
     h('div', { class: 'page-panels' }, images.element, text.element)));
 
+  let opened = Infinity; // when the text was shown
+
   // These keys mean something else to the editor, so they are taken first.
   function onKeydownFirst(event) {
     const command = event.ctrlKey || event.metaKey;
     let run = null;
     if (command && !event.altKey && !event.shiftKey && event.key === 'Enter') {
-      run = () => head.correctedNext.click();
+      run = () => {
+        if (performance.now() - opened >= READING_TIME) head.correctedNext.click();
+      };
     } else if (event.altKey && !command && !event.shiftKey && event.code === 'KeyG') {
       run = () => head.pageNumber.focus();
     }
@@ -76,6 +87,7 @@ export async function mount(container, { params, query }) {
 
   try {
     await text.start({ versionId: Number(query.get('version')), line: Number(query.get('line')) });
+    opened = performance.now();
   } catch (error) {
     await leave();
     throw error;

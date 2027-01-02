@@ -170,6 +170,39 @@ test('previews, undoes and saves image settings', async () => {
   assert.deepEqual(stored.document, { gamma: 1.3 });
 });
 
+test('does not turn other pages when the settings of a turned page are saved for all', async () => {
+  const [{ id }, { id: other }] = [pages[3], pages[4]];
+  await app.api('PATCH', `/pages/${id}`, { preprocess: { rotate: 90, sharpen: 0.4 } });
+  await open(id);
+  await page.click('.image-settings-button');
+  await changeSetting('gamma', 1.6);
+  await page.click('.save-document-settings');
+  await done('whole document');
+  let stored = await preprocess(id);
+  assert.deepEqual(stored.page, { rotate: 90 });
+  assert.equal(stored.document.gamma, 1.6);
+  assert.equal(stored.document.sharpen, 0.4);
+  assert.equal((await preprocess(other)).effective.rotate, 0);
+
+  await changeSetting('gamma', 1.7);
+  await page.click('.save-default-settings');
+  await done('saved as the default');
+  stored = await preprocess(id);
+  assert.deepEqual([stored.global.gamma, stored.global.rotate, stored.page.rotate], [1.7, 0, 90]);
+
+  // A rotation chosen in the form is meant for all pages.
+  const before = await source();
+  await page.selectOption('#image-setting-rotate', '180');
+  await page.waitForFunction((old) => (
+    document.querySelector('.image-scroll img').getAttribute('src') !== old), before);
+  await page.waitForFunction(() => !document.querySelector('.message-info'));
+  await page.click('.save-document-settings');
+  await done('whole document');
+  assert.equal((await preprocess(id)).page, null);
+  assert.equal((await preprocess(other)).effective.rotate, 180);
+  await app.api('PATCH', `/documents/${documentId}`, { preprocess: null });
+});
+
 test('moves between pages and documents with links, buttons, keys and typed numbers', async () => {
   const at = (id) => page.waitForFunction((hash) => (
     location.hash === hash && document.querySelector('.cm-focused')), `#/page/${id}`);
@@ -216,9 +249,15 @@ test('moves between pages and documents with links, buttons, keys and typed numb
 
   await app.api('PATCH', `/pages/${pages[2].id}`, { status: 'corrected' });
   await open(pages[1].id);
+  assert.match(await page.title(), /^Page 2 of loose-pages - /);
+  await page.waitForTimeout(700); // the key does nothing on a page that has just opened
   await page.keyboard.type('Checked. ');
   await page.keyboard.press('Control+Enter');
   await at(pages[3].id);
+  await page.keyboard.press('Control+Enter'); // pressed twice by accident
+  await page.waitForTimeout(300);
+  assert.equal(await page.inputValue('.page-number'), '4');
+  assert.equal(await status(pages[3].id), 'transcribed');
   assert.equal(await status(pages[1].id), 'corrected');
   const { current_version_id: version } = await app.api('GET', `/pages/${pages[1].id}`);
   assert.match((await app.api('GET', `/versions/${version}`)).text, /^Checked\. # /);
