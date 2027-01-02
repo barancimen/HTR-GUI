@@ -428,6 +428,72 @@ def test_text_below_a_see_through_image_counts(tmp_path):
     assert layered(tmp_path / "a.pdf", draw)[1]
 
 
+# --- Damaged PDF pages ------------------------------------------------------
+
+def page_with_changed_stream(path, suffix, change):
+    """A scanned page whose image data went through `change`."""
+    image = cv2.imencode(suffix, notebook_page(400, 300))[1].tobytes()
+    with pymupdf.open() as document:
+        page = document.new_page(width=216, height=288)
+        page.insert_image(page.rect, stream=image)
+        xref = page.get_images()[0][0]
+        encoding = document.xref_get_key(xref, "Filter")[1]
+        document.update_stream(xref, change(document.xref_stream_raw(xref)), compress=0)
+        document.xref_set_key(xref, "Filter", encoding)
+        document.save(path)
+
+
+@pytest.mark.parametrize("suffix", [".jpg", ".png", ".jp2"])
+@pytest.mark.parametrize("change", [
+    lambda data: data[:len(data) // 2], lambda data: data[:100] + bytes(len(data) // 2), lambda data: b""])
+def test_damaged_image_in_a_pdf(tmp_path, suffix, change):
+    path = tmp_path / "a.pdf"
+    page_with_changed_stream(path, suffix, change)
+    for _ in range(2):  # MuPDF keeps images, and then gives no second warning
+        with pytest.raises(ValueError, match="page 1 is damaged"):
+            imaging.load_page(path)
+    with pytest.raises(ValueError, match="page 1 is damaged"):
+        imaging.render_processed(path, 0, None, cache_dir=tmp_path / "cache")
+    assert not list(tmp_path.rglob("cache/**/*.jpg"))
+
+
+@pytest.mark.parametrize("suffix, missing", [(".jpg", 2), (".jpg", 1), (".png", 5)])
+def test_missing_last_bytes_do_no_harm(tmp_path, suffix, missing):
+    path = tmp_path / "a.pdf"
+    page_with_changed_stream(path, suffix, lambda data: data[:-missing])
+    assert imaging.load_page(path).shape == (400, 300, 3)
+
+
+def test_pdf_file_that_was_cut_off(tmp_path):
+    path = tmp_path / "a.pdf"
+    with pymupdf.open() as document:
+        for seed in range(4):
+            noise = np.random.default_rng(seed).integers(100, 250, (400, 300), np.uint8)
+            page = document.new_page(width=216, height=288)
+            page.insert_image(page.rect, stream=imaging.encode_jpeg(noise))
+        data = document.tobytes()
+    path.write_bytes(data[:len(data) * 6 // 10])
+    assert imaging.load_page(path, 0).std() > 10
+    for index in (2, 3):
+        with pytest.raises(ValueError, match=f"page {index + 1} is damaged"):
+            imaging.load_page(path, index)
+
+
+def test_repaired_pdf_is_shown(tmp_path):
+    path = tmp_path / "a.pdf"
+    with pymupdf.open() as document:
+        page = document.new_page(width=216, height=288)
+        page.insert_image(page.rect, stream=imaging.encode_jpeg(notebook_page(400, 300)))
+        contents = page.get_contents()[0]
+        document.update_stream(contents, b"what is this\n" + document.xref_stream(contents) + b"\nQ Q >>")
+        document.xref_set_key(page.xref, "Type", "null")
+        document.new_page()
+        data = document.tobytes()
+    path.write_bytes(data[:data.rindex(b"xref")])
+    assert imaging.load_page(path, 0).std() > 10
+    assert imaging.load_page(path, 1).min() == 255  # an empty page is not damaged
+
+
 # --- Parameters -------------------------------------------------------------
 
 @pytest.mark.parametrize("params", [None, {}, [], "text", 5])

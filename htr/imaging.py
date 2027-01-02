@@ -5,6 +5,7 @@ import json
 import logging
 import math
 import os
+import re
 import tempfile
 import threading
 from collections import OrderedDict
@@ -219,9 +220,55 @@ def _render_size(path: Path, page_index: int, pdf_dpi: int, max_side: int) -> tu
     return max(1, round(width * scale)), max(1, round(height * scale))
 
 
+# Messages of MuPDF after which a part of the page is missing.
+_LOST_PART = re.compile(r"cannot load content stream|JPX|cannot (complete|decode) jbig2"
+                        r"|cannot (decode|render) image")
+# Messages that also come when only the last bytes of an image are missing,
+# which is common and does no harm.
+_CUT_IMAGE = re.compile(r"padding truncated image|premature end|read error|ignoring zlib error")
+# Messages that matter when nothing at all was drawn.
+_NOT_DRAWN = re.compile(r"^(syntax error|non-page object|premature end|format error: object is not)",
+                        re.MULTILINE)
+
+# An image may lack this share of its rows before the page counts as damaged.
+_CUT_SHARE = 0.02
+
+
+def _has_cut_image(page: pymupdf.Page) -> bool:
+    """Whether the data of an image on the page ends well before its last row."""
+    document = page.parent
+    channels = {(info["width"], info["height"]): info["colorspace"] for info in page.get_image_info()}
+    for xref, mask, width, height, depth, colour, _, _, encoding, *_ in page.get_images(full=True):
+        count = 1 if colour == "Indexed" else channels.get((width, height)) or 1
+        row = (width * depth * count + 7) // 8
+        data = document.xref_stream(xref) or b""
+        if "JPX" in encoding:
+            continue  # comes as it is stored, and has messages of its own
+        if len(data) < (1 - _CUT_SHARE) * row * height:
+            return True
+        if "DCT" in encoding:
+            # The JPEG decoder fills the rows it has no data for with medium gray.
+            end = np.frombuffer(data, np.uint8)[-math.ceil(_CUT_SHARE * height) * row:]
+            if end.min(initial=127) >= 127 and end.max(initial=128) <= 128:
+                return True
+    return False
+
+
+def _check_page(page: pymupdf.Page, pixels: np.ndarray, messages: str) -> None:
+    """Raise when MuPDF could not draw all of the page. It only gives warnings
+    and leaves the missing part white, gray or black."""
+    if (_LOST_PART.search(messages)
+            or _CUT_IMAGE.search(messages) and _has_cut_image(page)
+            or _NOT_DRAWN.search(messages) and pixels.min() == pixels.max()):
+        # Otherwise the half-read image would be used without a message next time.
+        pymupdf.TOOLS.store_shrink(100)
+        raise ValueError(f"page {page.number + 1} is damaged. Replace the file with an intact copy.")
+
+
 def _load_pdf_page(path: Path, page_index: int, size: tuple[int, int]) -> np.ndarray:
     width, height = size
     with _pdf_lock:
+        pymupdf.TOOLS.mupdf_warnings()  # also forgets the messages so far
         page = _get_pdf_page(path, page_index)
         # Whole pixels in both directions keep the pixels of a scan as they are.
         matrix = pymupdf.Matrix(width / page.rect.width, height / page.rect.height)
@@ -229,6 +276,9 @@ def _load_pdf_page(path: Path, page_index: int, size: tuple[int, int]) -> np.nda
         rgb = np.frombuffer(pixmap.samples, np.uint8).reshape(
             pixmap.height, pixmap.stride)[:, :pixmap.width * 3]
         rgb = rgb.reshape(pixmap.height, pixmap.width, 3)
+        messages = pymupdf.TOOLS.mupdf_warnings()
+        if messages:
+            _check_page(page, rgb, messages)
         # A rounding error in MuPDF can add a row or a column.
         return cv2.cvtColor(rgb[:height, :width], cv2.COLOR_RGB2BGR)
 
