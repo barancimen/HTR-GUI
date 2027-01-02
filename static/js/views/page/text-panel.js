@@ -10,10 +10,6 @@ import { createDiff } from './diff.js';
 import { versionLabel } from './labels.js';
 import { createWatcher } from './transcribe.js';
 
-// A new transcription is not put in front of the user in the middle of a
-// word. It waits until nothing was typed for this long.
-const TYPING_PAUSE = 1500;
-
 const SHORTCUTS = [
   ['Ctrl+Enter', 'Mark the page as corrected and go to the next page to review'],
   ['Alt+Page Down', 'Go to the next page'],
@@ -32,7 +28,8 @@ export function createTextPanel(ctx) {
   let version = null;
   let saver = null;
   let wanted = null; // the version picked last in the select
-  let lastTyped = 0;
+  let typed = false; // whether the user has changed any text since the page was opened
+  let readyId = null; // the new version that is offered but not shown yet
   let olderDraft = null; // text from an earlier visit that the user has to decide about
   let savedStyle = ctx.detail.style;
 
@@ -58,6 +55,12 @@ export function createTextPanel(ctx) {
     if (confirm(question)) ctx.action(remove, () => deleteVersion(version.id));
   });
   const jobState = h('p', { class: 'job-state', role: 'status', hidden: true });
+
+  const showReady = actionButton('show-version', 'Show it', async () => {
+    await open(readyId);
+    newIsShown();
+    editor.focus();
+  });
 
   // Two texts exist for one version, and only the user knows which is wanted.
   const keepMine = actionButton('keep-mine', 'Keep my text as a new version', async () => {
@@ -163,7 +166,7 @@ export function createTextPanel(ctx) {
     parent: editorHost,
     uncertainRegex: ctx.settings.values.uncertain_regex,
     onChange(text) {
-      lastTyped = Date.now();
+      typed = true;
       saver?.change(text);
       renderMarks();
     },
@@ -194,7 +197,9 @@ export function createTextPanel(ctx) {
     makeCurrent.hidden = isCurrent;
     for (const node of [makeCurrent, copy, remove]) ctx.setDisabled(node, !version);
     for (const node of [transcribeFirst, transcribeAgain]) {
-      ctx.setDisabled(node, watcher.watching || ctx.detail.missing);
+      // A page that waits for a batch can still be sent at once.
+      const waitsForBatch = watcher.job?.batch && !watcher.job.batch_sent;
+      ctx.setDisabled(node, (watcher.watching && !waitsForBatch) || ctx.detail.missing);
     }
     if (!ctx.isBusy(corrected)) corrected.checked = status === 'corrected' && isCurrent;
     ctx.setDisabled(corrected, !isCurrent);
@@ -238,10 +243,37 @@ export function createTextPanel(ctx) {
     renderNotices();
   }
 
-  function renderJob(text, failed = false) {
-    jobState.textContent = text;
-    jobState.hidden = !text;
+  // content is a text or a list of texts and elements.
+  function renderJob(content, failed = false) {
+    readyId = null;
+    clear(jobState).append(...[content].flat());
+    jobState.hidden = content === '';
     jobState.classList.toggle('error', failed);
+  }
+
+  function renderProgress(job) {
+    if (job.batch_sent) {
+      renderJob(['This page is in a batch, and the answer can take a day. To stop it, cancel the batch on the ',
+        h('a', { href: '#/jobs' }, 'Queue page'), '.']);
+    } else if (job.batch) {
+      const name = (version ? transcribeAgain : transcribeFirst).textContent;
+      renderJob(`This page waits for a batch, and the answer can take a day. Press "${name}" to send it at once instead.`);
+    } else {
+      const text = job.status === 'running' ? 'Transcribing.' : 'Waiting in the queue.';
+      renderJob(job.note ? `${text} ${job.note}` : text);
+    }
+    render();
+  }
+
+  // Says which version counts for the page when it is not the new one.
+  function currentNote() {
+    const current = ctx.detail.versions.find((item) => item.is_current);
+    return current && current.id !== version?.id ? ` Version ${current.number} is still the current one.` : '';
+  }
+
+  function newIsShown() {
+    ctx.setAddress(version);
+    renderJob(`Version ${version.number} is new and is shown now.${currentNote()}`);
   }
 
   function showDiff(result) {
@@ -270,13 +302,15 @@ export function createTextPanel(ctx) {
 
   // Shows another version, or none. The text shown until now is saved first,
   // and the editor and its saver change together, so that nothing typed in
-  // between can end up in the wrong version.
-  async function open(versionId) {
+  // between can end up in the wrong version. Returns false when nothing was
+  // shown, because the view was left or stay() says so at the last moment.
+  async function open(versionId, stay = () => false) {
     await flush();
     const next = versionId ? await get(`/versions/${versionId}`) : null;
     await flush();
-    if (ctx.left) return;
+    if (ctx.left || stay()) return false;
 
+    if (readyId === versionId) renderJob('');
     version = next;
     saver = null;
     setOlderDraft(null);
@@ -287,6 +321,7 @@ export function createTextPanel(ctx) {
     closeDiff();
     diff.setVersion(next?.id ?? null);
     info.setVersion(next);
+    return true;
   }
 
   function startSaver(opened) {
@@ -379,7 +414,7 @@ export function createTextPanel(ctx) {
     ctx.setAddress(version);
     editor.focus();
     if (!created.is_current) {
-      toast('The new version is shown. The corrected version is still the current one.');
+      toast(`The new version is shown.${currentNote()}`);
     }
   }
 
@@ -437,16 +472,21 @@ export function createTextPanel(ctx) {
 
   const watcher = createWatcher({
     pageId: ctx.id,
-    onProgress: (job) => renderJob(job.status === 'running' ? 'Transcribing.' : 'Waiting in the queue.'),
+    onProgress: renderProgress,
     onFinished: finishTranscription,
   });
 
   async function transcribe() {
     await flush();
-    await post('/transcribe', { page_ids: [ctx.id], priority: true });
+    const wasInBatch = watcher.watching && watcher.job?.batch;
+    const { queued } = await post('/transcribe', { page_ids: [ctx.id], priority: true });
     if (ctx.left) return;
-    renderJob('Waiting in the queue.');
-    watcher.start();
+    if (queued) renderJob('Waiting in the queue.');
+    await watcher.start();
+    if (queued || ctx.left) return;
+    toast(wasInBatch && !watcher.job?.batch
+      ? 'This page does not wait for a batch any more. It is sent at once.'
+      : 'This page was not sent again, because it is already being worked on.');
   }
 
   async function finishTranscription(job) {
@@ -460,15 +500,13 @@ export function createTextPanel(ctx) {
       render();
       return;
     }
-    while (Date.now() - lastTyped < TYPING_PAUSE) {
-      renderJob('The new version is ready. It is shown when you stop typing.');
-      await new Promise((resolve) => setTimeout(resolve, 200));
-      if (ctx.left) return;
-    }
     await attempt(() => ctx.queue(async () => {
       if (ctx.left) return;
       const known = new Set(ctx.detail.versions.map((item) => item.id));
+      const wasCurrent = version?.is_current;
       renderJob('');
+      // When this fails, the save state says so.
+      await flush().catch(() => {});
       await reload();
       // Without an entry in the queue, a version that was not there before
       // is the result.
@@ -479,14 +517,21 @@ export function createTextPanel(ctx) {
         renderJob('The transcription is no longer in the queue.');
         return;
       }
-      renderJob(`Version ${created.number} is ready.`);
-      await open(created.id);
-      if (ctx.left) return;
-      ctx.setAddress(version);
-      renderJob(created.is_current
-        ? `Version ${created.number} is new and is shown now.`
-        : `Version ${created.number} is new and is shown now. The corrected version is still the `
-          + 'current one.');
+      // The server keeps a changed text as the current one, but it did not
+      // know about changes that were not saved yet.
+      if (typed && wasCurrent && created.is_current && version.edited) {
+        ctx.setDetail(await patch(`/pages/${ctx.id}`, { current_version_id: version.id }));
+      }
+      // The user may be reading the scan before typing on, so the text on the
+      // screen only changes when nothing was done with it.
+      const busy = () => version && (typed || !diffHost.hidden);
+      if (!busy() && await open(created.id, busy)) newIsShown();
+      else if (!ctx.left) {
+        const isCurrent = ctx.detail.versions.some((item) => item.id === created.id && item.is_current);
+        renderJob([`Version ${created.number} is ready${isCurrent ? ' and is the current one now' : ''}. `,
+          showReady]);
+        readyId = created.id;
+      }
     }));
     if (!ctx.left) render();
   }
@@ -495,6 +540,7 @@ export function createTextPanel(ctx) {
 
   ctx.onDetail((detail) => {
     const meta = detail.versions.find((item) => item.id === version?.id);
+    if (readyId && !detail.versions.some((item) => item.id === readyId)) renderJob('');
     if (meta) {
       version = { ...version, ...meta };
       info.setVersion(version);
@@ -517,9 +563,8 @@ export function createTextPanel(ctx) {
       if (ctx.left) return;
       const { job } = ctx.detail;
       if (watcher.isActive(job)) {
-        renderJob(job.status === 'running' ? 'Transcribing.' : 'Waiting in the queue.');
+        renderProgress(job);
         watcher.start();
-        render();
       } else if (job?.status === 'error') {
         renderJob(`The last transcription failed: ${job.error}`, true);
       }

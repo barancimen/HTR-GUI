@@ -13,9 +13,12 @@ let pageIds;
 
 before(async () => {
   app = await startApp();
-  // A second copy of the scans, so that no test gets a page that another one changed.
-  for (const name of await readdir(app.library)) {
-    await cp(path.join(app.library, name), path.join(app.library, 'again', name), { recursive: true });
+  // More copies of the scans, so that no test gets a page that another one changed.
+  const names = await readdir(app.library);
+  for (const copy of ['again', 'once-more']) {
+    for (const name of names) {
+      await cp(path.join(app.library, name), path.join(app.library, copy, name), { recursive: true });
+    }
   }
   const documents = await app.seed();
   const details = await Promise.all(documents.map(({ id }) => app.api('GET', `/documents/${id}`)));
@@ -344,28 +347,34 @@ test('switching versions never mixes their texts', async () => {
 
 test('transcribes again, also on a corrected page', async () => {
   const id = takePage();
-  const first = (await detailOf(id)).current_version_id;
+  const current = async () => (await detailOf(id)).versions.find((version) => version.is_current).number;
   await open(id);
-  await page.keyboard.type('Mine. ');
   await click('.transcribe-again');
-  await page.locator('.job-state', { hasText: /Waiting in the queue\.|Transcribing\./ }).waitFor();
-  assert.ok(await page.isDisabled('.transcribe-again'));
-  await page.locator('.job-state', { hasText: 'Version 2 is new' }).waitFor();
+  await page.locator('.job-state', { hasText: /^Version 2 is new and is shown now\.$/ }).waitFor();
   assert.match(await shown(), /^Version 2, model, .*, current$/);
-  assert.doesNotMatch(await editorText(), /Mine/);
-  assert.match(await textOf(first), /^Mine\. /);
   assert.ok(await page.isEnabled('.transcribe-again'));
 
-  await page.check('.corrected input');
-  await until(async () => (await detailOf(id)).status === 'corrected', 'not corrected');
+  // A text that the user changed stays on the screen and stays the current one.
+  await page.click('.cm-content');
+  await page.keyboard.type('Mine. ');
   await click('.transcribe-again');
-  await page.locator('.job-state', { hasText: 'The corrected version is still the current one.' }).waitFor();
+  await page.locator('.job-state', { hasText: /^Version 3 is ready\. / }).waitFor();
+  assert.match(await shown(), /^Version 2, .*, current, edited$/);
+  assert.match(await editorText(), /Mine\. /);
+  assert.equal(await current(), 2);
+  await page.click('.show-version');
+  await page.locator('.job-state', { hasText: 'Version 2 is still the current one.' }).waitFor();
   assert.match(await shown(), /^Version 3, model, [^,]*$/);
-  const detail = await detailOf(id);
-  assert.equal(detail.versions.find((version) => version.is_current).number, 2);
-  assert.equal(detail.status, 'corrected');
   assert.ok(await page.isDisabled('.corrected input'));
   assert.ok(await page.isVisible('.corrected-hint'));
+
+  await app.api('PATCH', `/pages/${id}`, { status: 'corrected' });
+  await page.reload();
+  await page.waitForSelector('.cm-focused');
+  await click('.transcribe-again');
+  await page.locator('.job-state', { hasText: 'Version 4 is new' }).waitFor();
+  assert.match(await page.textContent('.job-state'), /Version 2 is still the current one\.$/);
+  assert.deepEqual([(await detailOf(id)).status, await current()], ['corrected', 2]);
   await click('.version-info summary');
   await page.locator('.version-info dt', { hasText: 'Error rate' }).waitFor();
   assert.match(await page.textContent('.version-prompt pre'), /transcri/i);
@@ -375,26 +384,94 @@ test('transcribes again, also on a corrected page', async () => {
   assert.equal((await detailOf(id)).status, 'transcribed');
 });
 
-test('shows a transcription that was already running, and waits for the typing to stop', async () => {
-  const id = takePage();
-  const first = (await detailOf(id)).current_version_id;
-  let running = true; // made-up transcriptions are too fast to be caught running
+// Shows the page with a made-up entry in the queue until null is returned.
+async function pretendJob(id, job) {
   await page.route(`**/api/pages/${id}`, async (route) => {
     const response = await route.fetch();
     const detail = await response.json();
-    if (running) detail.job = { id: 0, status: 'running', error: null, version_id: null };
+    const values = job();
+    if (values) detail.job = { id: 0, error: null, version_id: null, batch: false, batch_sent: false, note: null, ...values };
     await route.fulfill({ response, json: detail });
   });
+}
+
+test('offers a transcription that was already running when the user has typed', async () => {
+  const id = takePage();
+  const first = (await detailOf(id)).current_version_id;
+  let running = true; // made-up transcriptions are too fast to be caught running
+  await pretendJob(id, () => running && { status: 'running' });
   await open(id);
   await page.locator('.job-state', { hasText: 'Transcribing.' }).waitFor();
   assert.ok(await page.isDisabled('.transcribe-again'));
+  await page.keyboard.type('Not saved yet,');
   await app.api('POST', '/transcribe', { page_ids: [id] });
   await app.waitForQueue();
   running = false;
-  await page.keyboard.type('Still typing this sentence here.', { delay: 80 });
-  await page.locator('.job-state', { hasText: 'Version 2 is new' }).waitFor();
-  assert.match(await textOf(first), /^Still typing this sentence here\.# /);
-  assert.match(await editorText(), /^# /);
+  await page.keyboard.type(' still typing this sentence here.', { delay: 50 });
+  await page.locator('.job-state', { hasText: 'Version 2 is ready' }).waitFor();
+  await page.waitForTimeout(2000);
+  assert.match(await editorText(), /^Not saved yet, still typing this sentence here\.# /);
+  assert.equal(await currentText(id), await textOf(first));
+  assert.match(await textOf(first), /^Not saved yet, still typing this sentence here\.# /);
+});
+
+test('keeps an open comparison when a transcription arrives', async () => {
+  const id = takePage();
+  await app.api('POST', `/pages/${id}/versions`, { text: 'Another text.' });
+  let running = true;
+  await pretendJob(id, () => running && { status: 'running' });
+  await open(id);
+  await click('.differences summary');
+  await click('.show-differences');
+  await page.waitForSelector('.diff');
+  await app.api('POST', '/transcribe', { page_ids: [id] });
+  await app.waitForQueue();
+  running = false;
+  await page.locator('.job-state', { hasText: 'Version 3 is ready' }).waitFor();
+  assert.ok(await page.isVisible('.diff'));
+  await page.click('.show-version');
+  await page.waitForSelector('.diff', { state: 'detached' });
+  assert.match(await shown(), /^Version 3,/);
+});
+
+test('says that a page waits for a batch, and can send it at once', async () => {
+  const id = takePage();
+  let job = { status: 'queued', batch: true };
+  let asked = 0;
+  await pretendJob(id, () => { asked += 1; return job; });
+  await open(id);
+  await page.locator('.job-state', { hasText: 'waits for a batch' }).waitFor();
+  await page.waitForTimeout(2500);
+  assert.ok(asked <= 3, `the server was asked ${asked} times`);
+  const answer = { queued: 0, skipped: 1, job_ids: [] };
+  await page.route('**/api/transcribe', (route) => {
+    assert.equal(route.request().postDataJSON().priority, true);
+    job = { status: 'queued', note: 'The queue is paused for a test.' };
+    return route.fulfill({ json: answer });
+  });
+  await click('.transcribe-again');
+  await page.locator('.message', { hasText: 'It is sent at once.' }).waitFor();
+  await page.locator('.job-state', { hasText: 'Waiting in the queue. The queue is paused for a test.' }).waitFor();
+  assert.ok(await page.isDisabled('.transcribe-again'));
+  job = { status: 'running' };
+  await page.locator('.job-state', { hasText: 'Transcribing.' }).waitFor();
+
+  job = { status: 'running', batch: true, batch_sent: true };
+  await page.locator('.job-state', { hasText: 'To stop it, cancel the batch on the Queue page.' }).waitFor();
+  assert.ok(await page.isDisabled('.transcribe-again'));
+
+  // The batch is sent just before the button is pressed.
+  job = { status: 'queued', batch: true };
+  await page.reload();
+  await page.locator('.job-state', { hasText: 'waits for a batch' }).waitFor();
+  await page.unroute('**/api/transcribe');
+  await page.route('**/api/transcribe', (route) => {
+    job = { status: 'running', batch: true, batch_sent: true };
+    return route.fulfill({ json: answer });
+  });
+  await click('.transcribe-again');
+  await page.locator('.message', { hasText: 'was not sent again' }).waitFor();
+  await page.locator('.job-state', { hasText: 'This page is in a batch' }).waitFor();
 });
 
 test('shows why a transcription failed', async () => {
