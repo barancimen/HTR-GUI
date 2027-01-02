@@ -1,8 +1,9 @@
 import pytest
 
-from htr import defaults, textops
+from htr import defaults, patterns, textops
 
-SRC = "notebooks/scan [1], eski.pdf"
+SRC = "notebooks/scan [1], old.pdf"
+MARKS = defaults.UNCERTAIN_REGEX
 
 
 @pytest.mark.parametrize("raw, expected", [
@@ -71,17 +72,61 @@ def test_other_text_is_left_alone(text):
 
 def test_count_uncertain():
     text = "a {?b?} {??} rec{?ie?}ve {? open"
-    assert textops.count_uncertain(text, defaults.UNCERTAIN_REGEX) == 3
-    assert textops.count_uncertain("", defaults.UNCERTAIN_REGEX) == 0
-    assert textops.count_uncertain(text, "(") == 0
-    assert textops.count_uncertain(text, "") == 0
+    assert textops.count_uncertain([text, "", "{??}"], MARKS) == [3, 0, 1]
+    for pattern in ("(", "", "a{99999999999999999999}", "(" * 5000 + ")" * 5000):
+        assert textops.count_uncertain([text, text], pattern) == [0, 0]
+
+
+@pytest.mark.parametrize("pattern, text, count", [
+    (r"^\?\?.*", "a\n?? b\n?? c", 2),
+    (r"\{\?[^}]*\?\}", "{?a\nb?} {?c?}", 1),
+    (r"\?\w+\?", "?s\u00fc\u00df? ?so?", 1),
+])
+def test_marks_are_counted_as_in_the_editor(pattern, text, count):
+    """One line at a time, and with the letters that JavaScript knows."""
+    assert textops.count_uncertain([text], pattern) == [count]
 
 
 def test_strip_uncertain():
-    assert textops.strip_uncertain("a {?b c?} {??}rec{?ei?}ve") == "a b c receive"
-    assert textops.strip_uncertain("{?why??}") == "why?"
-    assert textops.strip_uncertain("") == ""
-    assert textops.strip_uncertain("{? a }") == "{? a }"
+    texts = ["a {?b c?} {??}rec{?ei?}ve", "{?why??}", "", "{? a }"]
+    assert textops.strip_uncertain(texts, MARKS) == ["a b c receive", "why?", "", "{? a }"]
+    assert textops.strip_uncertain(texts, "(") == texts
+    # The first group is the guess. Without one the mark stays as it is.
+    text = ["a <<b>> {?c?}"]
+    assert textops.strip_uncertain(text, r"<<(.*?)>>|\{\?.*?\?\}") == ["a b c"]
+    assert textops.strip_uncertain(text, r"<<.*?>>") == text
+
+
+def test_error_rate_uses_the_pattern():
+    assert textops.cer("a <<b>> c", "a b c", r"<<(.*?)>>") == 0
+    assert textops.cer("a <<b>> c", "a b c", MARKS) == 0.8
+
+
+def test_a_slow_pattern_is_stopped(monkeypatch):
+    monkeypatch.setattr(patterns, "LIMIT_S", 0.2)
+    monkeypatch.setattr(patterns, "_paused", {})
+    slow, text = r"(a+)+$", "a" * 40 + "b"
+    with pytest.raises(patterns.TooSlow):
+        patterns.search(slow, True, [text], 10)
+    assert patterns.search("b", True, [text], 10)[0] == 1
+    with pytest.raises(patterns.TooSlow):
+        textops.count_uncertain([text], slow)
+    # The pattern is not tried again at once, and the marks count as text.
+    monkeypatch.setattr(patterns._marks, "run", None)
+    assert textops.cer(text, "a" * 40, slow) == 1 / 40
+
+
+def test_a_process_that_ended_is_replaced():
+    assert textops.count_uncertain(["{??}"], MARKS) == [1]
+    patterns._marks._process.kill()
+    patterns._marks._process.wait()
+    assert textops.count_uncertain(["{??}"], MARKS) == [1]
+
+
+def test_offsets_count_as_in_javascript():
+    spans = lambda text: patterns.search("b", True, [text], 1)[1][0][3]
+    assert spans("\uffffb b") == [[1, 2], [3, 4]]
+    assert spans("\U0001F600b\U0001F600 b") == [[2, 3], [6, 7]]
 
 
 @pytest.mark.parametrize("hyp, ref, expected", [
@@ -99,21 +144,23 @@ def test_strip_uncertain():
     ("fëte", "fête", 0.25),
 ])
 def test_cer(hyp, ref, expected):
-    assert textops.cer(hyp, ref) == expected
+    assert textops.cer(hyp, ref, MARKS) == expected
 
 
 def test_cer_remembers_its_answers(monkeypatch):
     calls = []
     monkeypatch.setattr(textops, "_CER_ANSWERS", {})
     monkeypatch.setattr(textops, "_cer", lambda *texts: calls.append(texts) or 0.5)
-    assert [textops.cer("ab", "c"), textops.cer("ab", "c")] == [0.5, 0.5]
+    assert [textops.cer("ab", "c", MARKS), textops.cer("ab", "c", MARKS)] == [0.5, 0.5]
     assert calls == [("ab", "c")]
     # The same letters divided in another way are another question.
-    textops.cer("a", "bc")
-    textops.cer("c", "ab")
+    textops.cer("a", "bc", MARKS)
+    textops.cer("c", "ab", MARKS)
     assert len(calls) == 3
-    monkeypatch.setattr(textops, "_CER_ANSWERS_LIMIT", 3)
-    textops.cer("x", "y")
+    textops.cer("ab", "c", "<<.*?>>")  # so is another pattern
+    assert len(calls) == 4
+    monkeypatch.setattr(textops, "_CER_ANSWERS_LIMIT", 4)
+    textops.cer("x", "y", MARKS)
     assert len(textops._CER_ANSWERS) == 1
 
 

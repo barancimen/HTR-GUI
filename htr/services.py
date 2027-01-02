@@ -138,10 +138,10 @@ def delete_version(version_id: int) -> int:
     return page["id"]
 
 
-def version_cer(version: sqlite3.Row, reference: str) -> float:
+def version_cer(version: sqlite3.Row, reference: str, settings: dict) -> float:
     """Error rate of a version, measured against the corrected text."""
     text = version["original_text"] if version["source"] == "model" else version["text"]
-    return 0.0 if text == reference else textops.cer(text, reference)
+    return 0.0 if text == reference else textops.cer(text, reference, settings["uncertain_regex"])
 
 
 # --- Changing pages ---------------------------------------------------------

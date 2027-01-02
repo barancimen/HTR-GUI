@@ -1,10 +1,9 @@
 """Checking the values of a settings request."""
 
 import math
-import re
 from pathlib import Path
 
-from . import config, defaults, imaging
+from . import config, db, defaults, imaging, patterns
 from .errors import UserError
 
 _SPEC = {entry["key"]: entry for entry in defaults.SETTINGS_SPEC}
@@ -20,6 +19,8 @@ def check_settings(changes: dict, current: dict) -> dict:
             checked[key] = imaging.normalize_params({**current["preprocess"], **value})
         elif key in _SPEC:
             checked[key] = _check(_SPEC[key], value)
+            if key == "uncertain_regex" and value not in (current[key], defaults.UNCERTAIN_REGEX):
+                _try_pattern(f'"{_SPEC[key]["label"]}"', value)
         else:
             raise UserError(f'There is no setting called "{key}".')
     return checked
@@ -48,6 +49,23 @@ def _check(spec: dict, value):
     return _check_text(spec["key"], name, value)
 
 
+def _try_pattern(name: str, pattern: str) -> None:
+    """Refuse a pattern that does not compile, matches empty text or takes too
+    long on the stored texts."""
+    texts = [row["text"] for row in db.all_rows(
+        "SELECT text FROM versions UNION ALL "
+        "SELECT original_text FROM versions WHERE original_text != text")]
+    try:
+        matches_nothing = patterns.check_marks(pattern, texts)
+    except patterns.InvalidPattern as error:
+        raise UserError(f"{name} is not a valid regular expression: {error}.") from None
+    except patterns.TooSlow:
+        raise UserError(f"{name} takes too long on the stored transcriptions. "
+                        "Use a simpler pattern.") from None
+    if matches_nothing:
+        raise UserError(f"{name} must not match empty text.")
+
+
 def _check_number(spec: dict, name: str, value):
     if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value):
         raise UserError(f"{name} must be a number.")
@@ -62,12 +80,6 @@ def _check_number(spec: dict, name: str, value):
 
 def _check_text(key: str, name: str, value: str) -> str:
     if key == "uncertain_regex":
-        try:
-            pattern = re.compile(value)
-        except re.error as error:
-            raise UserError(f"{name} is not a valid regular expression: {error}.") from None
-        if pattern.search(""):
-            raise UserError(f"{name} must not match empty text.")
         return value
     value = value.strip()
     if key == "model" and not value:

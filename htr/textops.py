@@ -6,7 +6,7 @@ import re
 
 from rapidfuzz.distance import Levenshtein
 
-from . import defaults
+from . import defaults, patterns
 
 _START = rf"\[[ \t]*{defaults.ILLUSTRATION_WORD}[ \t]*:"
 
@@ -23,7 +23,6 @@ _ILLUSTRATION = re.compile(
     re.IGNORECASE | re.ASCII,
 )
 
-_UNCERTAIN = re.compile(r"\{\?(.*?)\?\}")
 _FENCED = re.compile(r"\s*```(?:markdown|md)?\n(.*\n)?[ \t]*```\s*", re.DOTALL | re.IGNORECASE)
 _FENCE_LINE = re.compile(r"^[ \t]*```", re.MULTILINE)
 _TOKEN = re.compile(r"\s+|\w+|[^\w\s]")
@@ -73,22 +72,26 @@ def unlabel_illustrations(text: str) -> str:
         lambda m: f"[{defaults.ILLUSTRATION_WORD}: {_description(m)}]", text)
 
 
-def count_uncertain(text: str, pattern: str) -> int:
-    """Number of non-empty matches, or 0 when the pattern does not compile."""
+def count_uncertain(texts: list[str], pattern: str) -> list[int]:
+    """Number of uncertain marks in each text, or 0 when the pattern does not
+    compile. Raises patterns.TooSlow."""
     try:
-        regex = re.compile(pattern)
-    except re.error:
-        return 0
-    return sum(1 for match in regex.finditer(text) if match.group())
+        return patterns.count_marks(pattern, texts)
+    except patterns.InvalidPattern:
+        return [0] * len(texts)
 
 
-def strip_uncertain(text: str) -> str:
-    """Replace every uncertain mark with the guess inside it."""
-    return _UNCERTAIN.sub(r"\1", text)
+def strip_uncertain(texts: list[str], pattern: str) -> list[str]:
+    """Replace every uncertain mark with the guess inside it. A pattern that
+    does not compile changes nothing. Raises patterns.TooSlow."""
+    try:
+        return patterns.unwrap_marks(pattern, texts)
+    except patterns.InvalidPattern:
+        return texts
 
 
 def _normalize_for_cer(text: str) -> str:
-    text = unlabel_illustrations(strip_uncertain(_unify_newlines(text)))
+    text = unlabel_illustrations(text)
     return _strip_line_ends(re.sub(r"[ \t]+", " ", text)).strip("\n")
 
 
@@ -99,10 +102,11 @@ _CER_ANSWERS: dict[bytes, float] = {}
 _CER_ANSWERS_LIMIT = 100_000
 
 
-def cer(hypothesis: str, reference: str) -> float:
-    """Character error rate. Can be above 1.0."""
+def cer(hypothesis: str, reference: str, pattern: str) -> float:
+    """Character error rate, with uncertain marks counted as the guess inside
+    them. Can be above 1.0."""
     digest = hashlib.blake2b(digest_size=16)
-    for text in (hypothesis, reference):
+    for text in (hypothesis, reference, pattern):
         data = text.encode("utf-8", "surrogatepass")
         digest.update(b"%d:" % len(data))
         digest.update(data)
@@ -111,7 +115,12 @@ def cer(hypothesis: str, reference: str) -> float:
     if answer is None:
         if len(_CER_ANSWERS) >= _CER_ANSWERS_LIMIT:
             _CER_ANSWERS.clear()
-        answer = _CER_ANSWERS[key] = _cer(hypothesis, reference)
+        texts = [_unify_newlines(text) for text in (hypothesis, reference)]
+        try:
+            texts = strip_uncertain(texts, pattern)
+        except patterns.TooSlow:
+            return _cer(*texts)  # with the marks, and not kept
+        answer = _CER_ANSWERS[key] = _cer(*texts)
     return answer
 
 

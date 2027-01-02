@@ -5,7 +5,7 @@ import numpy as np
 import pytest
 from PIL import Image
 
-from htr import defaults, services
+from htr import defaults, patterns, services
 from tests.conftest import make_pdf, make_png
 
 SUMMARY = {"id", "document_id", "document_name", "page_number", "source_file", "status", "style",
@@ -450,7 +450,8 @@ def test_settings(api, folders):
     ("nonsense", 1), ("model", ""), ("model", 3), ("model", None), ("concurrency", 0),
     ("concurrency", 1.5), ("concurrency", "3"), ("concurrency", True), ("temperature", 3),
     ("thinking_level", "huge"), ("examples_prefer_same_style", 1), ("uncertain_regex", "("),
-    ("uncertain_regex", "a*"), ("preprocess", None), ("library_dir", "run.sh")])
+    ("uncertain_regex", "a*"), ("uncertain_regex", "a{99999999999999999999}"),
+    ("uncertain_regex", "(" * 5000 + ")" * 5000), ("preprocess", None), ("library_dir", "run.sh")])
 def test_bad_settings_are_refused(api, key, value):
     before = api.get("/api/settings").json()
     message = refused(api.put("/api/settings", json={"max_retries": 1, key: value}))
@@ -463,6 +464,23 @@ def test_uncertain_pattern_is_used(api, ids):
     add(api, ids[0], "<<a>> {?b?} <<c>>")
     api.put("/api/settings", json={"uncertain_regex": "<<.*?>>"})
     assert page(api, ids[0])["uncertain_count"] == 2
+
+
+def test_slow_patterns_are_stopped(api, ids, monkeypatch):
+    monkeypatch.setattr(patterns, "LIMIT_S", 0.3)
+    monkeypatch.setattr(patterns, "_paused", {})
+    slow = "(a+)+$"
+    api.put("/api/settings", json={"uncertain_regex": slow})  # harmless while there is no text
+    version = add(api, ids[0], "a" * 40 + "b")
+    assert version["uncertain_count"] == 0
+    assert "too long" in refused(api.get("/api/pages?has_uncertain=1"))
+    assert api.get("/api/pages").json()["total"] == 6
+    assert "too long" in refused(api.get("/api/search", params={"q": slow}))
+    assert api.get("/api/search?q=b").json()["total"] == 1
+    for pattern in (defaults.UNCERTAIN_REGEX, "b"):
+        assert api.put("/api/settings", json={"uncertain_regex": pattern}).status_code == 200
+    assert "too long" in refused(api.put("/api/settings", json={"uncertain_regex": slow}))
+    assert page(api, ids[0])["uncertain_count"] == 1
 
 
 def test_credential(api, folders, monkeypatch):
