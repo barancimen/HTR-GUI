@@ -97,7 +97,7 @@ PREPROCESS_SPEC = [
     {"key": "rotate", "label": "Rotate clockwise (degrees)", "type": "choice",
      "choices": [0, 90, 180, 270]},
     {"key": "max_side", "label": "Longest side in pixels (0 keeps the original size)",
-     "type": "int", "min": 0, "max": 6000, "step": 64},
+     "type": "int", "min": 0, "max": 6000, "step": 16},
     {"key": "grayscale", "label": "Convert to grayscale", "type": "bool"},
     {"key": "flatten_background", "label": "Even out shadows and uneven lighting", "type": "bool"},
     {"key": "flatten_kernel", "label": "Size of the area used to estimate the background",

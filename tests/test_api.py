@@ -453,6 +453,13 @@ def test_settings(api, folders):
     assert defaults.DEFAULT_PREPROCESS["gamma"] == 1.0
 
 
+def test_sliders_reach_their_largest_value():
+    for entry in defaults.PREPROCESS_SPEC + defaults.SETTINGS_SPEC:
+        if "step" in entry:
+            steps = (entry["max"] - entry["min"]) / entry["step"]
+            assert steps == pytest.approx(round(steps)), entry["key"]
+
+
 @pytest.mark.parametrize("key, value", [
     ("nonsense", 1), ("model", ""), ("model", 3), ("model", None), ("concurrency", 0),
     ("concurrency", 1.5), ("concurrency", "3"), ("concurrency", True), ("temperature", 3),
